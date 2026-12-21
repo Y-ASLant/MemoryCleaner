@@ -71,10 +71,41 @@ pub fn build_cleanup_result_message(
     }
 }
 
+/// Keep the first line short for shells that join the title and body.
+pub fn cleanup_toast(completed: &[&str], errors: &[&str], effect: &str) -> (String, String) {
+    if errors.is_empty() && !completed.is_empty() && !effect.is_empty() {
+        return (
+            t!("notification.optimize_title").to_string(),
+            effect.replace(" · ", " ").replace(" → ", "→"),
+        );
+    }
+    (
+        t!("notification.result_title").to_string(),
+        build_cleanup_result_message(completed, errors, effect),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::locale::with_locale;
+
+    #[test]
+    fn toast_shows_effect_first_and_never_hides_errors() {
+        with_locale("zh-TW", || {
+            let effect = "+1.42 GB · 39% → 30%";
+            let (title, body) = cleanup_toast(&["工作集"], &[], effect);
+            assert_eq!(title, "清理完成");
+            assert_eq!(body, "+1.42 GB 39%→30%");
+            for completed in [&[][..], &["快取"][..]] {
+                let (title, body) = cleanup_toast(completed, &["工作集"], effect);
+                assert!(!title.contains("完成"));
+                assert!(body.contains("工作集") && body.contains("失敗"));
+            }
+            assert_eq!(cleanup_toast(&[], &[], "").1, "未執行清理");
+            assert_eq!(cleanup_toast(&["工作集"], &[], "45% → 46%").1, "45%→46%");
+        });
+    }
 
     #[test]
     fn format_freed_message_only_when_memory_increased() {

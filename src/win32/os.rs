@@ -11,7 +11,7 @@ pub fn is_supported() -> bool {
     is_build_at_least(WINDOWS_8_MIN_BUILD)
 }
 
-/// 显示中英双语「不支持的操作系统」消息框。仅在
+/// 显示本地化「不支持的操作系统」消息框。仅在
 /// [`is_supported`] 为 `false` 时调用。
 pub fn reject_unsupported() {
     use windows::Win32::Foundation::HWND;
@@ -19,8 +19,10 @@ pub fn reject_unsupported() {
     use windows::core::PCWSTR;
 
     let name = crate::version::APP_NAME;
-    let message = crate::win32::wide_null(&format!(
-        "{name} 需要 Windows 8 或更高版本。\r\n{name} requires Windows 8 or later."
+    let message = crate::win32::wide_null(&rust_i18n::t!(
+        "os.unsupported",
+        locale = system_ui_locale(),
+        name = name
     ));
     let caption = crate::win32::wide_null(name);
     unsafe {
@@ -33,7 +35,7 @@ pub fn reject_unsupported() {
     }
 }
 
-/// 返回映射到受支持应用语言的系统 UI 区域（`zh-CN` 或 `en`）。
+/// 返回映射到受支持应用语言的系统 UI 区域（`zh-CN`、`zh-TW` 或 `en`）。
 pub fn system_ui_locale() -> &'static str {
     use windows::Win32::Globalization::GetUserDefaultUILanguage;
 

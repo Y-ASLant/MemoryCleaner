@@ -141,3 +141,23 @@ fn settings_save_replaces_existing_file() {
         assert!(Settings::load().debug_logging);
     });
 }
+
+#[test]
+fn traditional_chinese_persists_across_restarts() {
+    with_temp_appdata(|dir| {
+        let settings = Settings {
+            language: "zh-TW".into(),
+            cleanup_hotkey_enabled: false,
+            ..Settings::default()
+        };
+        settings.save();
+        let restored = Settings::load();
+        assert_eq!(restored.language, "zh-TW");
+        assert_eq!(restored.effective_locale(), "zh-TW");
+        assert!(!restored.cleanup_hotkey_enabled);
+        let text = fs::read_to_string(dir.join("MemoryCleanerLite/settings.toml")).unwrap();
+        assert!(text.contains("工作列字型大小"));
+        assert!(text.contains("介面語言"));
+        assert!(!text.contains("任务栏"));
+    });
+}

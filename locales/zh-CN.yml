@@ -3,154 +3,222 @@ _version: 2
 # Memory area labels
 area.working_set:
   zh-CN: "工作集"
+  zh-TW: "工作集"
   en: "Working Set"
 area.system_file_cache:
   zh-CN: "系统文件缓存"
+  zh-TW: "系統檔案快取"
   en: "System File Cache"
 area.modified_page_list:
   zh-CN: "已修改页面"
+  zh-TW: "已修改的記憶體分頁"
   en: "Modified Page List"
 area.standby_list:
   zh-CN: "待机列表"
+  zh-TW: "待命清單"
   en: "Standby List"
 area.standby_list_low_priority:
   zh-CN: "待机列表(低优先级)"
+  zh-TW: "待命清單（低優先順序）"
   en: "Standby List (Low)"
 area.combined_page_list:
   zh-CN: "合并页面"
+  zh-TW: "合併記憶體分頁"
   en: "Combined Page List"
 area.modified_file_cache:
   zh-CN: "已修改文件"
+  zh-TW: "已修改的檔案快取"
   en: "Modified File Cache"
 area.unknown:
   zh-CN: "未知区域"
+  zh-TW: "未知區域"
   en: "Unknown"
 
 # Memory / metrics (tooltip)
 memory.physical:
   zh-CN: "物理内存"
+  zh-TW: "實體記憶體"
   en: "Physical Memory"
 memory.virtual:
   zh-CN: "提交内存"
+  zh-TW: "已認可記憶體"
   en: "Committed Memory"
 memory.unavailable:
   zh-CN: "无法读取内存信息"
+  zh-TW: "無法讀取記憶體資訊"
   en: "Unable to read memory info"
 metrics.cpu_network_summary:
   zh-CN: "CPU %{cpu} · ↓ %{down} · ↑ %{up}"
+  zh-TW: "CPU %{cpu} · ↓ %{down} · ↑ %{up}"
   en: "CPU %{cpu} · ↓ %{down} · ↑ %{up}"
 
 # Tray menu
 tray.optimize:
   zh-CN: "一键清理"
+  zh-TW: "立即清理"
   en: "Clean Up"
 tray.quit:
   zh-CN: "退出程序"
+  zh-TW: "結束程式"
   en: "Quit"
 tray.menu_areas:
   zh-CN: "清理区域"
+  zh-TW: "清理項目"
   en: "Cleanup Areas"
 tray.menu_auto_cleanup:
   zh-CN: "自动清理"
+  zh-TW: "自動清理"
   en: "Auto Cleanup"
 tray.menu_threshold:
   zh-CN: "占用阈值"
+  zh-TW: "使用率門檻"
   en: "Usage Threshold"
 tray.menu_settings:
   zh-CN: "设置"
+  zh-TW: "設定"
   en: "Settings"
 tray.open_config:
   zh-CN: "打开配置目录"
+  zh-TW: "開啟設定資料夾"
   en: "Open Config Folder"
 tray.threshold_off:
   zh-CN: "关闭阈值"
+  zh-TW: "停用使用率門檻"
   en: "Threshold Off"
 tray.notifications:
   zh-CN: "清理完成通知"
+  zh-TW: "清理通知"
   en: "Cleanup Notifications"
 tray.tooltip:
   zh-CN: "物理内存: %{percent}"
+  zh-TW: "實體記憶體：%{percent}"
   en: "Physical: %{percent}"
 tray.tooltip_virtual:
   zh-CN: "提交内存: %{percent}"
+  zh-TW: "已認可記憶體：%{percent}"
   en: "Committed: %{percent}"
 tray.tooltip_system_working_set:
   zh-CN: "系统工作集: %{current}"
+  zh-TW: "系統工作集：%{current}"
   en: "System working set: %{current}"
 tray.tooltip_cpu:
   zh-CN: "CPU: %{percent}"
+  zh-TW: "CPU：%{percent}"
   en: "CPU: %{percent}"
 tray.tooltip_network:
   zh-CN: "网速: ↓ %{down} · ↑ %{up}"
+  zh-TW: "網路速度：↓ %{down} · ↑ %{up}"
   en: "Network: ↓ %{down} · ↑ %{up}"
 
 
 settings.taskbar_window:
   zh-CN: "任务栏窗口"
+  zh-TW: "工作列監控視窗"
   en: "Taskbar Window"
 
 # Settings labels used by tray
 settings.run_at_startup:
   zh-CN: "开机自启"
+  zh-TW: "登入時自動啟動"
   en: "Run at Startup"
 settings.debug_logging:
   zh-CN: "调试日志"
+  zh-TW: "偵錯記錄"
   en: "Debug Logging"
 settings.cleanup_hotkey:
   zh-CN: "全局快捷键"
+  zh-TW: "全域快速鍵"
   en: "Global Hotkey"
 settings.auto_cleanup:
   zh-CN: "自动清理"
+  zh-TW: "自動清理"
   en: "Automatic Cleanup"
 settings.language:
   zh-CN: "界面语言"
+  zh-TW: "介面語言"
   en: "Interface Language"
 settings.language_auto:
   zh-CN: "跟随系统"
+  zh-TW: "跟隨系統"
   en: "Auto"
+settings.language_tw:
+  zh-CN: "繁體中文（台灣）"
+  zh-TW: "繁體中文（台灣）"
+  en: "繁體中文（台灣）"
 settings.language_zh:
   zh-CN: "简体中文"
+  zh-TW: "簡體中文"
   en: "简体中文"
 settings.language_en:
   zh-CN: "English"
+  zh-TW: "English"
   en: "English"
 
 tooltip.select_areas:
   zh-CN: "请先选择清理区域"
+  zh-TW: "請先勾選要清理的項目"
   en: "Please select cleanup areas first"
 
 optimize.volume_flush_failed:
   zh-CN: "卷 %{volumes} 刷新失败"
+  zh-TW: "無法將快取寫入磁碟區 %{volumes}"
   en: "Volume(s) %{volumes} flush failed"
 
 cleanup.none:
   zh-CN: "未执行清理"
+  zh-TW: "未執行清理"
   en: "No cleanup performed"
 cleanup.failed:
   zh-CN: "清理失败：%{errors}"
+  zh-TW: "清理失敗：%{errors}"
   en: "Cleanup failed: %{errors}"
 cleanup.completed:
   zh-CN: "清理完成（%{count} 项）"
+  zh-TW: "清理完成（%{count} 項）"
   en: "Completed (%{count} items)"
 cleanup.completed_detail:
   zh-CN: "清理完成 · %{detail}"
+  zh-TW: "清理完成 · %{detail}"
   en: "Completed · %{detail}"
 cleanup.partial:
   zh-CN: "完成 %{count} 项，失败：%{errors}"
+  zh-TW: "已完成 %{count} 項，清理失敗：%{errors}"
   en: "%{count} done, failed: %{errors}"
 cleanup.partial_detail:
   zh-CN: "完成 %{count} 项，失败：%{errors} · %{detail}"
+  zh-TW: "已完成 %{count} 項，清理失敗：%{errors} · %{detail}"
   en: "%{count} done, failed: %{errors} · %{detail}"
 cleanup.pressure_change:
   zh-CN: "%{before}% → %{after}%"
+  zh-TW: "%{before}% → %{after}%"
   en: "%{before}% → %{after}%"
 
 notification.optimize_title:
-  zh-CN: "内存优化完成"
-  en: "Memory Cleanup Complete"
+  zh-CN: "清理完成"
+  zh-TW: "清理完成"
+  en: "Cleanup complete"
+notification.result_title:
+  zh-CN: "清理结果"
+  zh-TW: "清理結果"
+  en: "Cleanup result"
+notification.blocked:
+  zh-CN: "清理通知（Windows 已关闭）"
+  zh-TW: "清理通知（Windows 已關閉）"
+  en: "Cleanup notifications (off in Windows)"
+notification.worker_failed:
+  zh-CN: "无法启动清理，请稍后重试。"
+  zh-TW: "無法開始清理，請稍後再試。"
+  en: "Could not start cleanup. Please try again."
 notification.optimize_start_title:
   zh-CN: "开始内存清理"
+  zh-TW: "開始清理記憶體"
   en: "Memory Cleanup Started"
 notification.optimize_start_body:
   zh-CN: "正在执行内存优化…"
+  zh-TW: "正在清理記憶體…"
   en: "Running memory cleanup…"
+
+os.unsupported:
+  zh-CN: "%{name} 需要 Windows 8 或更高版本。"
+  zh-TW: "%{name} 需要 Windows 8 或更新版本才能執行。"
+  en: "%{name} requires Windows 8 or later."

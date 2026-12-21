@@ -101,6 +101,11 @@ impl SystemMetricsSampler {
             .map(|at| now.saturating_duration_since(at).as_secs_f64())
             .unwrap_or(0.0);
 
+        // Do not advance the counter baseline when there is no useful interval.
+        if self.primed && elapsed < 0.15 {
+            return false;
+        }
+
         if let Some(system) = self.system.as_mut() {
             system.refresh_cpu_usage();
         }
@@ -133,15 +138,8 @@ impl SystemMetricsSampler {
         self.last_at = Some(now);
 
         let cpu_percent = self.system.as_ref().map(|s| s.global_cpu_usage());
-        // 间隔过短则保留上次速率，只更新 CPU。
-        let (download_bps, upload_bps) = if elapsed >= 0.15 {
-            (
-                Some(download_bytes as f64 / elapsed),
-                Some(upload_bytes as f64 / elapsed),
-            )
-        } else {
-            (self.snapshot.download_bps, self.snapshot.upload_bps)
-        };
+        let download_bps = Some(download_bytes as f64 / elapsed);
+        let upload_bps = Some(upload_bytes as f64 / elapsed);
 
         self.snapshot = CpuNetworkSnapshot {
             cpu_percent,
@@ -237,6 +235,16 @@ mod tests {
             assert_eq!(snap.upload_label(), "—");
             assert!(snap.summary_line().contains("CPU"));
         });
+    }
+
+    #[test]
+    fn short_refresh_does_not_consume_network_counters() {
+        let mut sampler = SystemMetricsSampler::new();
+        sampler.refresh();
+        sampler.last_at = Some(Instant::now());
+        let at = sampler.last_at;
+        assert!(!sampler.refresh());
+        assert_eq!(sampler.last_at, at);
     }
 
     #[test]

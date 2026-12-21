@@ -16,9 +16,9 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_NORMAL,
-    GetDC, GetDeviceCaps, GetTextExtentPoint32W, GetTextMetricsW, HDC, HFONT, HGDIOBJ, LOGPIXELSY,
-    OUT_DEFAULT_PRECIS, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    TEXTMETRICW, TRANSPARENT, TextOutW,
+    GdiFlush, GetDC, GetDeviceCaps, GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HDC, HFONT,
+    HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -55,13 +55,13 @@ const COL_GAP: i32 = 10;
 const LINE_GAP: i32 = 0;
 const GAP_FROM_NOTIFY: i32 = 2;
 /// 几何抖动阈值：过大时会盖住通知区/天气板边缘。
-const GEOMETRY_SLACK_PX: i32 = 2;
+const GEOMETRY_SLACK_PX: u32 = 2;
 /// UIA 结果 TTL；开关天气靠 TaskbarDa 即时失效，不靠这条。
 const WIDGETS_UIA_TTL: Duration = Duration::from_millis(500);
 /// TaskbarDa 开但 UIA 失败时，右侧天气板预留（96dpi 逻辑像素）。
 const WIDGETS_FALLBACK_WIDTH_96: i32 = 180;
 const THEME_RECHECK: Duration = Duration::from_secs(5);
-/// 文案未变时，任务栏几何/嵌套最多按此间隔复查（避免每秒 FindWindow/UIA）。
+/// 固定尺寸时，文字更新不触发 FindWindow/UIA。
 const GEOMETRY_RECHECK: Duration = Duration::from_secs(2);
 const FONT_TTF: &[u8] = include_bytes!("../fonts/Lilex-Regular.ttf");
 const FONT_FACE: &str = "Lilex";
@@ -118,7 +118,7 @@ struct TaskbarWindowState {
     light_text: bool,
     /// 主题缓存时刻，避免每秒读主题抖动导致反色闪。
     theme_checked_at: Instant,
-    /// 上次几何复查（内容未变时节流）。
+    /// 上次几何复查，独立于文字刷新。
     geom_checked_at: Instant,
 }
 
@@ -269,7 +269,9 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
             return;
         }
 
-        let dpi = taskbar_dpi();
+        let old_size = (state.width, state.height);
+        let due = needs_placement(state.pos_x == i32::MIN, state.geom_checked_at.elapsed());
+        let dpi = if due { taskbar_dpi() } else { state.dpi };
         let mut font_changed = false;
         if dpi != state.dpi && dpi > 0 {
             state.dpi = dpi;
@@ -328,12 +330,11 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
         }
 
         let content_changed = text_changed || theme_changed || font_changed;
-        if content_changed {
+        if due || font_changed || old_size != (state.width, state.height) {
             state.geom_checked_at = Instant::now();
-            relocate_and_paint(state, true);
-        } else if state.geom_checked_at.elapsed() >= GEOMETRY_RECHECK {
-            state.geom_checked_at = Instant::now();
-            relocate_and_paint(state, false);
+            relocate_and_paint(state, content_changed);
+        } else if content_changed {
+            present_layered(state);
         }
     });
 }
@@ -350,6 +351,14 @@ pub fn shutdown() {
 }
 
 /// 几何不变且内容未变 → 什么都不做。
+fn needs_placement(unplaced: bool, elapsed: Duration) -> bool {
+    unplaced || elapsed >= GEOMETRY_RECHECK
+}
+
+fn position_changed(previous: i32, current: i32) -> bool {
+    previous.abs_diff(current) > GEOMETRY_SLACK_PX
+}
+
 fn relocate_and_paint(state: &mut TaskbarWindowState, content_changed: bool) {
     ensure_embedded(state);
 
@@ -359,14 +368,10 @@ fn relocate_and_paint(state: &mut TaskbarWindowState, content_changed: bool) {
         return;
     };
 
-    let dx = state.pos_x - screen_x;
-    let dy = state.pos_y - screen_y;
-    let dw = state.width - width;
-    let dh = state.height - height;
-    let geometry_changed = dx.abs() > GEOMETRY_SLACK_PX
-        || dy.abs() > GEOMETRY_SLACK_PX
-        || dw.abs() > 2
-        || dh.abs() > 2;
+    let geometry_changed = position_changed(state.pos_x, screen_x)
+        || position_changed(state.pos_y, screen_y)
+        || state.width.abs_diff(width) > 2
+        || state.height.abs_diff(height) > 2;
 
     if !geometry_changed && !content_changed {
         return;
@@ -889,6 +894,30 @@ fn text_extent(hdc: HDC, text: &str) -> (i32, i32) {
     (size.cx, size.cy)
 }
 
+/// Restore the original bitmap before releasing the DIB.
+struct SelectedBitmap {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+
+impl SelectedBitmap {
+    unsafe fn new(dc: HDC, bitmap: HBITMAP) -> Option<Self> {
+        let previous = unsafe { SelectObject(dc, bitmap.into()) };
+        if previous.is_invalid() {
+            return None;
+        }
+        Some(Self { dc, previous })
+    }
+}
+
+impl Drop for SelectedBitmap {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+        }
+    }
+}
+
 /// 光栅化并 `UpdateLayeredWindow`：同一 DIB，避免中间 `Vec` 与二次位图。
 fn present_layered(state: &TaskbarWindowState) {
     let w = state.width.max(1);
@@ -925,7 +954,11 @@ fn present_layered(state: &TaskbarWindowState) {
             let _ = DeleteDC(mem);
             return;
         }
-        let _ = SelectObject(mem, dib.into());
+        let Some(selected) = SelectedBitmap::new(mem, dib) else {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem);
+            return;
+        };
         let old_font = SelectObject(mem, state.font.into());
         let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
         let light_text = state.light_text;
@@ -952,6 +985,8 @@ fn present_layered(state: &TaskbarWindowState) {
         draw_line(mem, &state.cpu, x_right, y0);
         draw_line(mem, &state.down, x_left, y1);
         draw_line(mem, &state.ram, x_right, y1);
+        // Finish batched text drawing before reading DIB pixels on the CPU.
+        let _ = GdiFlush();
         for pixel in px.iter_mut() {
             let v = *pixel;
             let b = v & 0xFF;
@@ -991,6 +1026,7 @@ fn present_layered(state: &TaskbarWindowState) {
             ULW_ALPHA,
         );
         let _ = SelectObject(mem, old_font);
+        drop(selected);
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem);
     }
@@ -1050,6 +1086,31 @@ unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relocation_handles_initial_position_and_negative_monitors() {
+        assert!(position_changed(i32::MIN, 1800));
+        assert!(position_changed(-1920, 1920));
+        assert!(!position_changed(-2, 0));
+        assert!(needs_placement(true, Duration::ZERO));
+        assert!(!needs_placement(false, Duration::from_secs(1)));
+        assert!(needs_placement(false, GEOMETRY_RECHECK));
+    }
+
+    #[test]
+    fn bitmap_is_deselected_before_deletion() {
+        use windows::Win32::Graphics::Gdi::CreateBitmap;
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let bitmap = CreateBitmap(8, 8, 1, 1, None);
+            assert!(!bitmap.is_invalid());
+            let guard = SelectedBitmap::new(dc, bitmap).unwrap();
+            drop(guard);
+            assert!(DeleteObject(bitmap.into()).as_bool());
+            assert!(DeleteDC(dc).as_bool());
+        }
+    }
 
     #[test]
     fn font_height_matches_msdn_muldiv() {
@@ -1123,7 +1184,7 @@ mod tests {
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
             let dib =
                 CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("dib");
-            let _ = SelectObject(mem, dib.into());
+            let selected = SelectedBitmap::new(mem, dib).unwrap();
             let _ = SelectObject(mem, font.into());
             let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
             px.fill(0);
@@ -1133,6 +1194,7 @@ mod tests {
             draw_line(mem, "CPU: 10%", 200, layout.y0);
             draw_line(mem, "↓: 12.3 MB/s", PAD_X, layout.y1);
             draw_line(mem, "RAM: 50%", 200, layout.y1);
+            assert!(GdiFlush().as_bool());
             let mut min_y = h;
             let mut max_y = -1;
             let mut weight = 0i64;
@@ -1154,6 +1216,7 @@ mod tests {
                 }
             }
             let _ = SelectObject(mem, old);
+            drop(selected);
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(mem);
             let _ = DeleteObject(font.into());

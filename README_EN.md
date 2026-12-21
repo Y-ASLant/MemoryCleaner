@@ -35,7 +35,7 @@ Artifact: `target/release/MemoryCleanerLite.exe`
 | `run_at_startup` | bool | `false` | Highest-privilege logon task, tray only |
 | `memory_areas` | u32 | `43` | Cleanup area bitmask |
 | `show_optimization_notifications` | bool | `true` | Toast when cleanup finishes |
-| `language` | string | `"auto"` | `auto` / `zh-CN` / `en` |
+| `language` | string | `"auto"` | `auto` / `zh-TW` / `zh-CN` / `en` |
 | `debug_logging` | bool | `false` | `App.log` beside the exe (≤ 2 MiB single file) |
 | `cleanup_hotkey_enabled` | bool | `true` | Global hotkey on/off |
 | `cleanup_hotkey` | string | `"Ctrl+Alt+C"` | Hotkey chord |

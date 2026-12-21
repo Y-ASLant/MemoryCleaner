@@ -35,7 +35,7 @@ cargo run --release
 | `run_at_startup` | bool | `false` | 登录后最高权限计划任务托盘启动 |
 | `memory_areas` | u32 | `43` | 清理区域位掩码 |
 | `show_optimization_notifications` | bool | `true` | 清理完成 Toast |
-| `language` | string | `"auto"` | `auto` / `zh-CN` / `en` |
+| `language` | string | `"auto"` | `auto` / `zh-TW` / `zh-CN` / `en` |
 | `debug_logging` | bool | `false` | 写入 exe 旁 `App.log`（单文件 ≤ 2 MiB） |
 | `cleanup_hotkey_enabled` | bool | `true` | 全局热键开关 |
 | `cleanup_hotkey` | string | `"Ctrl+Alt+C"` | 热键组合 |
