@@ -50,7 +50,7 @@ The features, screenshots, configuration options, and build instructions below d
 - **Auto Elevation** — Detects admin privileges at startup and triggers UAC elevation if needed
 - **Single Instance** — Named mutex plus wake event; repeated launches activate the existing instance and then exit the new process
 - **Platform UI Adaptation** — Windows 11 uses default rounded corners; Windows 10 automatically switches to square buttons, cards, dialogs, etc. (build < 22000)
-- **Interface Internationalization** — Simplified Chinese / English, switchable in the Window Behavior dialog; default is "Follow System" (detected via `GetUserDefaultUILanguage`)
+- **Interface Internationalization** — Traditional Chinese (Taiwan) / Simplified Chinese / English, switchable in the Window Behavior dialog; default is "Follow System" (detected via `GetUserDefaultUILanguage`)
 
 ## System Requirements
 
@@ -150,7 +150,7 @@ Config file: `%APPDATA%\MemoryCleaner\settings.toml`. Changes are saved in the b
 | `run_at_startup` | bool | `false` | Launch silently into the tray after Windows sign-in via a highest-privilege scheduled task |
 | `close_to_notification_area` | bool | `true` | Hide to tray on close instead of exiting |
 | `memory_areas` | u32 | `43` | Cleanup region bitmask (sum of `MemoryAreas` flag bits) |
-| `language` | string | `"auto"` | Interface language: `auto` (follow system), `zh-CN`, `en` |
+| `language` | string | `"auto"` | Interface language: `auto` (follow system), `zh-TW`, `zh-CN`, `en` |
 | `debug_logging` | bool | `false` | Write detailed runtime info to `App.log` in the application directory |
 | `show_optimization_notifications` | bool | `true` | Show Windows Toast on cleanup start/completion |
 | `cleanup_hotkey_enabled` | bool | `true` | Enable global cleanup hotkey |

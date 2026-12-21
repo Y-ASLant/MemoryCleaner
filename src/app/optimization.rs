@@ -402,9 +402,10 @@ impl MemoryCleanerApp {
                     app.sync_tray();
                     cx.notify();
                     if app.settings.show_optimization_notifications {
-                        Some((
-                            t!("notification.optimize_title").to_string(),
-                            notification_status,
+                        Some(crate::messages::cleanup_toast(
+                            &completed_refs,
+                            &errors_refs,
+                            &effect_detail,
                         ))
                     } else {
                         None

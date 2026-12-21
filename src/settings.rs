@@ -88,7 +88,7 @@ pub struct Settings {
     pub memory_areas: u32,
     /// 内存清理完成时弹出 Windows 通知。
     pub show_optimization_notifications: bool,
-    /// 界面语言："auto"、"zh-CN" 或 "en"。
+    /// 界面语言："auto"、"zh-CN"、"zh-TW" 或 "en"。
     pub language: String,
     /// 将调试输出写入可执行文件旁的 `App.log`。
     pub debug_logging: bool,
@@ -196,7 +196,7 @@ impl Settings {
     }
 
     fn normalize_language(&mut self) {
-        if !matches!(self.language.as_str(), "auto" | "zh-CN" | "en") {
+        if !matches!(self.language.as_str(), "auto" | "zh-CN" | "zh-TW" | "en") {
             self.language = "auto".into();
         }
     }
@@ -305,6 +305,7 @@ impl Settings {
     pub fn effective_locale(&self) -> &'static str {
         match self.language.as_str() {
             "zh-CN" => "zh-CN",
+            "zh-TW" => "zh-TW",
             "en" => "en",
             _ => crate::win32::os::system_ui_locale(),
         }
@@ -455,7 +456,17 @@ available_after = 2
     #[test]
     fn effective_locale_auto_returns_supported_locale() {
         let settings = Settings::default();
-        assert!(matches!(settings.effective_locale(), "zh-CN" | "en"));
+        assert!(matches!(
+            settings.effective_locale(),
+            "zh-CN" | "zh-TW" | "en"
+        ));
+    }
+
+    #[test]
+    fn traditional_chinese_survives_normalization() {
+        let settings = Settings::from_toml(r#"language = "zh-TW""#);
+        assert_eq!(settings.language, "zh-TW");
+        assert_eq!(settings.effective_locale(), "zh-TW");
     }
 
     #[test]

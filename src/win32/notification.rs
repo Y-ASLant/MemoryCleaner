@@ -28,6 +28,42 @@ pub fn init() -> Result<()> {
     Ok(())
 }
 
+fn create_notifier() -> Result<windows::UI::Notifications::ToastNotifier> {
+    let manager = windows::core::factory::<
+        ToastNotificationManager,
+        windows::UI::Notifications::IToastNotificationManagerStatics,
+    >()
+    .context("ToastNotificationManager factory failed")?;
+    let app_id = HSTRING::from(APP_USER_MODEL_ID);
+    let notifier: windows::UI::Notifications::ToastNotifier = unsafe {
+        let mut result = std::ptr::null_mut();
+        (manager.vtable().CreateToastNotifierWithId)(
+            manager.as_raw(),
+            std::mem::transmute_copy(&app_id),
+            &mut result,
+        )
+        .and_then(|| windows::core::Type::from_abi(result))
+    }
+    .context("CreateToastNotifierWithId failed")?;
+    Ok(notifier)
+}
+
+fn is_blocked(mode: windows::UI::Notifications::NotificationSetting) -> bool {
+    use windows::UI::Notifications::NotificationSetting as N;
+    matches!(
+        mode,
+        N::DisabledForApplication
+            | N::DisabledForUser
+            | N::DisabledByGroupPolicy
+            | N::DisabledByManifest
+    )
+}
+
+/// Read on menu/dialog open. A failed query does not imply Windows blocked toasts.
+pub fn blocked_by_windows() -> bool {
+    ComApartment::run(|| Ok(is_blocked(create_notifier()?.Setting()?))).unwrap_or(false)
+}
+
 pub fn show(title: &str, body: &str) -> Result<()> {
     let xml = format!(
         r#"<toast><visual><binding template="ToastText02"><text id="1">{}</text><text id="2">{}</text></binding></visual></toast>"#,
@@ -63,22 +99,7 @@ pub fn show(title: &str, body: &str) -> Result<()> {
             .and_then(|| windows::core::Type::from_abi(result))
         }
         .context("CreateToastNotification failed")?;
-        let manager = windows::core::factory::<
-            ToastNotificationManager,
-            windows::UI::Notifications::IToastNotificationManagerStatics,
-        >()
-        .context("ToastNotificationManager factory failed")?;
-        let app_id = HSTRING::from(APP_USER_MODEL_ID);
-        let notifier: windows::UI::Notifications::ToastNotifier = unsafe {
-            let mut result = std::ptr::null_mut();
-            (manager.vtable().CreateToastNotifierWithId)(
-                manager.as_raw(),
-                std::mem::transmute_copy(&app_id),
-                &mut result,
-            )
-            .and_then(|| windows::core::Type::from_abi(result))
-        }
-        .context("CreateToastNotifierWithId failed")?;
+        let notifier = create_notifier()?;
         notifier
             .Show(&toast)
             .context("ToastNotifier::Show failed")?;
@@ -274,6 +295,21 @@ mod tests {
         })
         .join()
         .expect("COM regression thread");
+    }
+
+    #[test]
+    fn only_known_blocks_change_the_notification_label() {
+        use windows::UI::Notifications::NotificationSetting as N;
+        assert!(!is_blocked(N::Enabled));
+        assert!(!is_blocked(N(999)));
+        for mode in [
+            N::DisabledForApplication,
+            N::DisabledForUser,
+            N::DisabledByGroupPolicy,
+            N::DisabledByManifest,
+        ] {
+            assert!(is_blocked(mode));
+        }
     }
 
     #[test]

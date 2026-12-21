@@ -92,3 +92,19 @@ fn settings_save_replaces_existing_file() {
         assert!(Settings::load().always_on_top);
     });
 }
+
+#[test]
+fn traditional_chinese_persists_across_restarts() {
+    with_temp_appdata(|_| {
+        let settings = Settings {
+            language: "zh-TW".into(),
+            cleanup_hotkey_enabled: false,
+            ..Settings::default()
+        };
+        settings.save();
+        let restored = Settings::load();
+        assert_eq!(restored.language, "zh-TW");
+        assert_eq!(restored.effective_locale(), "zh-TW");
+        assert!(!restored.cleanup_hotkey_enabled);
+    });
+}
