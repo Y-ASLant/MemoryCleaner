@@ -1,7 +1,9 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex, label::Label, v_flex};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use rust_i18n::t;
 
@@ -86,6 +88,37 @@ fn detail(entry: &CleanupHistoryEntry) -> String {
     .to_string()
 }
 
+fn failure_text(detail: &str) -> (String, Option<String>) {
+    // Saved history contains the area label in the language used at cleanup time.
+    // Localize it on display, leaving the original OS diagnostics intact.
+    if &*rust_i18n::locale() != "zh-TW" {
+        return (detail.to_owned(), None);
+    }
+    let Some((label, diagnostic)) = detail.split_once(": ") else {
+        return (detail.to_owned(), None);
+    };
+    let Some(area) = crate::optimize::MemoryAreas::all().iter().find(|area| {
+        ["zh-TW", "zh-CN", "en"]
+            .iter()
+            .any(|lang| t!(area.label_key(), locale = *lang).as_ref() == label)
+    }) else {
+        return (detail.to_owned(), None);
+    };
+    let key = if diagnostic.contains(" requires Se")
+        || diagnostic.contains("0x80070005")
+        || diagnostic.contains("0xC0000022")
+        || diagnostic.contains("0xC0000061")
+    {
+        "cleanup.history_denied"
+    } else {
+        "cleanup.history_failed"
+    };
+    (
+        t!(key, area = area.label()).to_string(),
+        Some(t!("cleanup.history_diagnostics", diagnostic = diagnostic).to_string()),
+    )
+}
+
 fn history_entry(index: usize, entry: &CleanupHistoryEntry, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
@@ -123,10 +156,23 @@ fn history_entry(index: usize, entry: &CleanupHistoryEntry, cx: &App) -> impl In
                                 .text_xs()
                                 .text_color(theme.muted_foreground),
                         )
-                        .children(entry.failure_details.iter().map(|detail| {
-                            Label::new(detail.clone())
+                        .children(entry.failure_details.iter().enumerate().map(|(i, detail)| {
+                            let (summary, diagnostic) = failure_text(detail);
+                            h_flex()
+                                .id(("cleanup-failure", i))
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .child(Label::new(summary).text_xs())
+                                .when_some(diagnostic, |row, text| {
+                                    row.child("  ⓘ").tooltip(move |window, cx| {
+                                        let text = text.clone();
+                                        Tooltip::element(move |_, _| {
+                                            div().w(px(340.)).text_xs().child(text.clone())
+                                        })
+                                        .when(!cx.theme().shadow, |tip| tip.shadow(Vec::new()))
+                                        .build(window, cx)
+                                    })
+                                })
                         })),
                 ),
         )
@@ -172,4 +218,22 @@ pub fn render_cleanup_history_dialog(
             ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failure_text;
+
+    #[test]
+    fn failure_keeps_diagnostics_and_translates_old_area_names() {
+        crate::locale::with_locale("zh-TW", || {
+            for area in ["待机列表", "Standby List", "待命清單"] {
+                let (text, tip) = failure_text(&format!("{area}: Access denied (0x80070005)"));
+                assert!(text.starts_with("待命清單清理失敗"));
+                assert!(!text.contains("Access denied"));
+                assert!(tip.unwrap().contains("Access denied (0x80070005)"));
+            }
+            assert_eq!(failure_text("custom error"), ("custom error".into(), None));
+        });
+    }
 }

@@ -1,9 +1,10 @@
 use super::*;
 use crate::ui::layout::{CONTROL_HEIGHT, SELECTOR_WIDTH};
 
-fn language_options() -> [(&'static str, String); 3] {
+fn language_options() -> [(&'static str, String); 4] {
     [
         ("auto", t!("settings.language_auto").to_string()),
+        ("zh-TW", t!("settings.language_tw").to_string()),
         ("zh-CN", t!("settings.language_zh").to_string()),
         ("en", t!("settings.language_en").to_string()),
     ]
@@ -327,6 +328,7 @@ fn render_cleanup_hotkey_row(
 
 pub fn render_window_behavior_dialog(
     weak: WeakEntity<MemoryCleanerApp>,
+    notifications_blocked: bool,
     cx: &App,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
@@ -461,7 +463,11 @@ pub fn render_window_behavior_dialog(
                 id: "dialog-switch-optimization-notifications",
                 icon: IconName::Bell,
                 title: t!("settings.optimization_notifications").to_string(),
-                description: t!("settings.optimization_notifications_desc").to_string(),
+                description: if notifications_blocked {
+                    t!("notification.blocked").to_string()
+                } else {
+                    t!("settings.optimization_notifications_desc").to_string()
+                },
                 checked: settings.show_optimization_notifications,
                 disabled: false,
             },

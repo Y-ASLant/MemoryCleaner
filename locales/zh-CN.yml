@@ -3,339 +3,473 @@ _version: 2
 # Memory area labels
 area.working_set:
   zh-CN: "工作集"
+  zh-TW: "工作集"
   en: "Working Set"
 area.system_file_cache:
   zh-CN: "系统文件缓存"
+  zh-TW: "系統檔案快取"
   en: "System File Cache"
 area.modified_page_list:
   zh-CN: "已修改页面"
+  zh-TW: "已修改的記憶體分頁"
   en: "Modified Page List"
 area.standby_list:
   zh-CN: "待机列表"
+  zh-TW: "待命清單"
   en: "Standby List"
 area.standby_list_low_priority:
   zh-CN: "待机列表(低优先级)"
+  zh-TW: "待命清單（低優先順序）"
   en: "Standby List (Low)"
 area.combined_page_list:
   zh-CN: "合并页面"
+  zh-TW: "合併記憶體分頁"
   en: "Combined Page List"
 area.modified_file_cache:
   zh-CN: "已修改文件"
+  zh-TW: "已修改的檔案快取"
   en: "Modified File Cache"
 area.unknown:
   zh-CN: "未知区域"
+  zh-TW: "未知區域"
   en: "Unknown"
 
 # Memory sections
 memory.physical:
   zh-CN: "物理内存"
+  zh-TW: "實體記憶體"
   en: "Physical Memory"
 memory.virtual:
   zh-CN: "提交内存"
+  zh-TW: "已認可記憶體"
   en: "Committed Memory"
 memory.system_working_set:
   zh-CN: "系统工作集"
+  zh-TW: "系統工作集"
   en: "System Working Set"
 memory.system_working_set_peak:
   zh-CN: "系统工作集 (峰值 %{peak})"
+  zh-TW: "系統工作集（最高 %{peak}）"
   en: "System Working Set (Peak %{peak})"
 memory.current:
   zh-CN: "当前 %{current} · %{percent}%"
+  zh-TW: "目前 %{current} · 最高值的 %{percent}%"
   en: "%{current} · %{percent}% of peak"
 
 # Tray menu
 tray.hide_window:
   zh-CN: "隐藏窗口"
+  zh-TW: "隱藏視窗"
   en: "Hide Window"
 tray.show_window:
   zh-CN: "显示窗口"
+  zh-TW: "顯示視窗"
   en: "Show Window"
 tray.optimize:
   zh-CN: "一键清理"
+  zh-TW: "立即清理"
   en: "Clean Up"
 tray.quit:
   zh-CN: "退出程序"
+  zh-TW: "結束程式"
   en: "Quit"
 tray.tooltip:
   zh-CN: "物理内存: %{percent}"
+  zh-TW: "實體記憶體：%{percent}"
   en: "Physical: %{percent}"
 tray.tooltip_virtual:
   zh-CN: "提交内存: %{percent}"
+  zh-TW: "已認可記憶體：%{percent}"
   en: "Committed: %{percent}"
 tray.tooltip_system_working_set:
   zh-CN: "系统工作集: %{current}"
+  zh-TW: "系統工作集：%{current}"
   en: "System working set: %{current}"
 
 # Settings / Window behavior dialog
 dialog.window_behavior:
   zh-CN: "应用设置"
+  zh-TW: "程式設定"
   en: "Application Settings"
 settings.save_failed:
   zh-CN: "设置保存失败；请检查配置目录权限，修改设置后将重试"
+  zh-TW: "無法儲存設定。請確認設定資料夾的寫入權限，下次修改設定時會再試一次。"
   en: "Settings could not be saved; check configuration permissions. Changes retry saving"
 settings.always_on_top:
   zh-CN: "窗口置顶"
+  zh-TW: "視窗置頂"
   en: "Always on Top"
 settings.always_on_top_desc:
   zh-CN: "窗口始终保持在最前面"
+  zh-TW: "讓視窗保持在其他視窗上方"
   en: "Keep window always in front"
 settings.close_to_tray:
   zh-CN: "关闭时隐藏到托盘"
+  zh-TW: "關閉時縮到系統匣"
   en: "Minimize to Tray on Close"
 settings.close_to_tray_desc:
   zh-CN: "点击关闭按钮时最小化到系统托盘"
+  zh-TW: "按下關閉按鈕後，程式會留在系統匣繼續執行。"
   en: "Minimize to system tray when closing"
 settings.run_at_startup:
   zh-CN: "开机自启"
+  zh-TW: "登入時自動啟動"
   en: "Run at Startup"
 settings.run_at_startup_desc:
   zh-CN: "登录 Windows 后静默启动到系统托盘（不显示主窗口）"
+  zh-TW: "登入 Windows 後自動在系統匣執行，不顯示主視窗。"
   en: "Start silently in the system tray after sign-in (no main window)"
 settings.run_at_startup_pending:
   zh-CN: "正在更新开机自启…"
+  zh-TW: "正在更新自動啟動設定…"
   en: "Updating startup settings…"
 settings.run_at_startup_failed:
   zh-CN: "更新失败；可重试，详情见调试日志"
+  zh-TW: "更新失敗，請再試一次，或查看偵錯記錄。"
   en: "Update failed; retry or check the debug log"
 settings.optimization_notifications:
   zh-CN: "优化后通知"
+  zh-TW: "清理通知"
   en: "Post-Optimization Notification"
 settings.optimization_notifications_desc:
   zh-CN: "内存优化开始与完成时显示 Windows 系统通知"
+  zh-TW: "開始及結束清理時，顯示 Windows 通知。"
   en: "Show Windows notifications when memory cleanup starts and completes"
 settings.debug_logging:
   zh-CN: "调试日志"
+  zh-TW: "偵錯記錄"
   en: "Debug Logging"
 settings.debug_logging_desc:
   zh-CN: "将详细运行信息写入程序目录下的 App.log（自动清理 7 天前的记录）"
+  zh-TW: "將執行記錄寫入程式資料夾的 App.log，並自動刪除超過 7 天的記錄。"
   en: "Write detailed logs to App.log next to the executable (auto-purges entries older than 7 days)"
 settings.cleanup_hotkey:
   zh-CN: "全局快捷键"
+  zh-TW: "全域快速鍵"
   en: "Global Hotkey"
 settings.cleanup_hotkey_desc:
   zh-CN: "点击右侧按钮录入快捷键，Esc 取消"
+  zh-TW: "按右側按鈕設定快速鍵，按 Esc 取消。"
   en: "Click the button to record a shortcut; Esc cancels"
 settings.cleanup_hotkey_recording:
   zh-CN: "按下快捷键…"
+  zh-TW: "請按下快速鍵…"
   en: "Press shortcut…"
 settings.cleanup_hotkey_failed:
   zh-CN: "快捷键注册失败；原设置未更改，请尝试其他组合键"
+  zh-TW: "無法使用這組快速鍵，請換一組。原設定已保留。"
   en: "Registration failed; settings unchanged. Try another shortcut"
 settings.auto_cleanup:
   zh-CN: "自动清理"
+  zh-TW: "自動清理"
   en: "Automatic Cleanup"
 settings.auto_cleanup_status_disabled:
   zh-CN: "当前：已关闭。开启后将在 Windows 内存不足或超过阈值时清理"
+  zh-TW: "已關閉。啟用後，記憶體不足或使用率達到門檻時會自動清理。"
   en: "Currently off. Enable to clean on low memory or above the threshold"
 settings.auto_cleanup_status_low_memory:
   zh-CN: "当前：仅在 Windows 报告物理内存不足时清理"
+  zh-TW: "僅在 Windows 偵測到實體記憶體不足時自動清理。"
   en: "Currently: only when Windows reports low physical memory"
 settings.auto_cleanup_status_threshold:
   zh-CN: "当前：Windows 报告物理内存不足，或使用率持续达到 %{threshold} 时清理"
+  zh-TW: "實體記憶體不足，或使用率持續達到 %{threshold} 時自動清理。"
   en: "Currently: when Windows reports low physical memory or usage stays at %{threshold}"
 settings.auto_cleanup_threshold:
   zh-CN: "内存占用阈值"
+  zh-TW: "記憶體使用率門檻"
   en: "Memory Usage Threshold"
 settings.auto_cleanup_threshold_desc:
   zh-CN: "使用率持续高于该阈值时自动清理"
+  zh-TW: "使用率持續達到設定值時，自動清理記憶體。"
   en: "Clean when usage stays above the threshold"
 settings.auto_cleanup_option_off:
   zh-CN: "关闭"
+  zh-TW: "關閉"
   en: "Off"
 settings.cleanup_areas:
   zh-CN: "清理区域"
+  zh-TW: "清理項目"
   en: "Cleanup Areas"
 settings.cleanup_areas_hint:
   zh-CN: "提示：「待机列表」与「待机列表(低优先级)」只能勾选其一"
+  zh-TW: "「待命清單」和「待命清單（低優先順序）」只能擇一勾選。"
   en: "Tip: \"Standby List\" and \"Standby List (Low)\" are mutually exclusive"
 settings.process_exclusion:
   zh-CN: "排除进程"
+  zh-TW: "排除的處理程序"
   en: "Excluded Processes"
 settings.process_exclusion_select:
   zh-CN: "选择进程"
+  zh-TW: "選擇處理程序"
   en: "Select process"
 settings.process_exclusion_add:
   zh-CN: "添加"
+  zh-TW: "新增"
   en: "Add"
 settings.process_exclusion_remove:
   zh-CN: "移除"
+  zh-TW: "移除"
   en: "Remove"
 settings.process_exclusion_empty:
   zh-CN: "暂无排除进程"
+  zh-TW: "尚未排除任何處理程序"
   en: "No excluded processes"
 settings.process_exclusion_picker_detail:
   zh-CN: "×%{count} · %{memory}"
+  zh-TW: "×%{count} · %{memory}"
   en: "×%{count} · %{memory}"
 settings.process_exclusion_picker_unknown:
   zh-CN: "—"
+  zh-TW: "—"
   en: "—"
 settings.language:
   zh-CN: "界面语言"
+  zh-TW: "介面語言"
   en: "Interface Language"
 settings.language_desc:
   zh-CN: "选择界面显示语言"
+  zh-TW: "選擇程式顯示的語言"
   en: "Select the interface display language"
 settings.language_auto:
   zh-CN: "跟随系统"
+  zh-TW: "跟隨系統"
   en: "Auto"
+settings.language_tw:
+  zh-CN: "繁體中文（台灣）"
+  zh-TW: "繁體中文（台灣）"
+  en: "繁體中文（台灣）"
 settings.language_zh:
   zh-CN: "简体中文"
+  zh-TW: "簡體中文"
   en: "简体中文"
 settings.language_en:
   zh-CN: "English"
+  zh-TW: "English"
   en: "English"
 
 # Cleanup button / status
 button.cleanup:
   zh-CN: "一键清理"
+  zh-TW: "立即清理"
   en: "Clean Up"
 button.cleanup_preparing:
   zh-CN: "准备清理…"
+  zh-TW: "正在準備清理…"
   en: "Preparing…"
 tooltip.select_areas:
   zh-CN: "请先选择清理区域"
+  zh-TW: "請先勾選要清理的項目"
   en: "Please select cleanup areas first"
 tooltip.start_cleanup:
   zh-CN: "开始清理内存"
+  zh-TW: "開始清理記憶體"
   en: "Start memory cleanup"
 
 # Optimize progress
 optimize.step:
   zh-CN: "正在清理 %{name}..."
+  zh-TW: "正在清理 %{name}…"
   en: "Cleaning %{name}..."
 optimize.step_with_progress:
   zh-CN: "正在清理 %{name} (%{volume}) [%{current}/%{total}]..."
+  zh-TW: "正在清理 %{name}（%{volume}）[%{current}/%{total}]…"
   en: "Cleaning %{name} (%{volume}) [%{current}/%{total}]..."
 optimize.volume_flush_failed:
   zh-CN: "卷 %{volumes} 刷新失败"
+  zh-TW: "無法將快取寫入磁碟區 %{volumes}"
   en: "Volume(s) %{volumes} flush failed"
 
 # Cleanup result messages
 cleanup.none:
   zh-CN: "未执行清理"
+  zh-TW: "未執行清理"
   en: "No cleanup performed"
 cleanup.failed:
   zh-CN: "清理失败：%{errors}"
+  zh-TW: "清理失敗：%{errors}"
   en: "Cleanup failed: %{errors}"
 cleanup.completed:
   zh-CN: "清理完成（%{count} 项）"
+  zh-TW: "清理完成（%{count} 項）"
   en: "Completed (%{count} items)"
 cleanup.completed_detail:
   zh-CN: "清理完成 · %{detail}"
+  zh-TW: "清理完成 · %{detail}"
   en: "Completed · %{detail}"
 cleanup.partial:
   zh-CN: "完成 %{count} 项，失败：%{errors}"
+  zh-TW: "已完成 %{count} 項，清理失敗：%{errors}"
   en: "%{count} done, failed: %{errors}"
 cleanup.partial_detail:
   zh-CN: "完成 %{count} 项，失败：%{errors} · %{detail}"
+  zh-TW: "已完成 %{count} 項，清理失敗：%{errors} · %{detail}"
   en: "%{count} done, failed: %{errors} · %{detail}"
 cleanup.pressure_change:
   zh-CN: "%{before}% → %{after}%"
+  zh-TW: "%{before}% → %{after}%"
   en: "%{before}% → %{after}%"
 cleanup.history:
   zh-CN: "清理历史"
+  zh-TW: "清理紀錄"
   en: "Cleanup History"
 cleanup.history_empty:
   zh-CN: "暂无已完成的清理记录"
+  zh-TW: "目前沒有清理紀錄"
   en: "No completed cleanup records yet"
 cleanup.history_source_manual:
   zh-CN: "手动清理"
+  zh-TW: "手動清理"
   en: "Manual cleanup"
 cleanup.history_source_low_memory:
   zh-CN: "Windows 内存不足"
+  zh-TW: "Windows 偵測到記憶體不足"
   en: "Windows low memory"
 cleanup.history_source_threshold:
   zh-CN: "内存阈值"
+  zh-TW: "記憶體使用率達到門檻"
   en: "Memory threshold"
 cleanup.history_just_now:
   zh-CN: "刚刚"
+  zh-TW: "剛才"
   en: "Just now"
 cleanup.history_minutes_ago:
   zh-CN: "%{count} 分钟前"
+  zh-TW: "%{count} 分鐘前"
   en: "%{count}m ago"
 cleanup.history_hours_ago:
   zh-CN: "%{count} 小时前"
+  zh-TW: "%{count} 小時前"
   en: "%{count}h ago"
 cleanup.history_days_ago:
   zh-CN: "%{count} 天前"
+  zh-TW: "%{count} 天前"
   en: "%{count}d ago"
+cleanup.history_denied:
+  zh-CN: "%{area}清理失败，权限不足。"
+  zh-TW: "%{area}清理失敗，權限不足。"
+  en: "Insufficient permissions to clean %{area}."
+cleanup.history_failed:
+  zh-CN: "%{area}清理失败。"
+  zh-TW: "%{area}清理失敗。"
+  en: "Could not clean %{area}."
+cleanup.history_diagnostics:
+  zh-CN: "技术信息：%{diagnostic}"
+  zh-TW: "技術資訊：%{diagnostic}"
+  en: "Details: %{diagnostic}"
 cleanup.history_detail:
   zh-CN: "选中 %{selected} 项 · 成功 %{completed} · 失败 %{failed} · %{before}% → %{after}% · 可用 %{available} · %{duration}"
+  zh-TW: "勾選 %{selected} 項 · 成功 %{completed} · 失敗 %{failed} · %{before}% → %{after}% · 可用記憶體 %{available} · %{duration}"
   en: "%{selected} selected · %{completed} done · %{failed} failed · %{before}% → %{after}% · available %{available} · %{duration}"
 
 notification.optimize_title:
-  zh-CN: "内存优化完成"
-  en: "Memory Cleanup Complete"
+  zh-CN: "清理完成"
+  zh-TW: "清理完成"
+  en: "Cleanup complete"
+notification.result_title:
+  zh-CN: "清理结果"
+  zh-TW: "清理結果"
+  en: "Cleanup result"
+notification.blocked:
+  zh-CN: "Windows 已关闭此应用的通知。"
+  zh-TW: "Windows 已關閉這個程式的通知。"
+  en: "Windows has disabled notifications for this app."
 notification.optimize_start_title:
   zh-CN: "开始内存清理"
+  zh-TW: "開始清理記憶體"
   en: "Memory Cleanup Started"
 notification.optimize_start_body:
   zh-CN: "正在执行内存优化…"
+  zh-TW: "正在清理記憶體…"
   en: "Running memory cleanup…"
 
 # Icon cache refresh
 icon_cache.confirm_title:
   zh-CN: "刷新桌面图标缓存"
+  zh-TW: "重建桌面圖示快取"
   en: "Refresh Desktop Icon Cache"
 icon_cache.confirm_desc:
   zh-CN: "修复桌面图标显示异常（如空白、错误图标）。将短暂结束并重启资源管理器，桌面与任务栏会闪断。是否继续？"
+  zh-TW: "如果桌面圖示變成空白或顯示錯誤，可以嘗試重建圖示快取。過程中會重新啟動檔案總管，桌面和工作列會短暫消失。要繼續嗎？"
   en: "Fixes abnormal desktop icons (e.g., blank or incorrect icons). Explorer will be briefly terminated and restarted; the desktop and taskbar will flicker. Continue?"
 icon_cache.confirm_action:
   zh-CN: "刷新"
+  zh-TW: "重建"
   en: "Refresh"
 icon_cache.refreshing:
   zh-CN: "正在刷新桌面图标缓存…"
+  zh-TW: "正在重建桌面圖示快取…"
   en: "Refreshing desktop icon cache…"
 icon_cache.tooltip:
   zh-CN: "刷新桌面图标缓存"
+  zh-TW: "重建桌面圖示快取"
   en: "Refresh Desktop Icon Cache"
 icon_cache.error.restart_explorer:
   zh-CN: "刷新失败：无法重启资源管理器"
+  zh-TW: "重建失敗，無法重新啟動檔案總管。"
   en: "Failed: could not restart Explorer"
 icon_cache.success:
   zh-CN: "桌面图标缓存已刷新"
+  zh-TW: "已重建桌面圖示快取"
   en: "Desktop icon cache refreshed"
 icon_cache.partial:
   zh-CN: "已刷新，部分缓存未能清理"
+  zh-TW: "已重建圖示快取，但部分舊快取無法清除。"
   en: "Refreshed, but some cache files could not be cleaned"
 icon_cache.log.kill_explorer_failed:
   zh-CN: "结束 explorer 失败: %{error}"
+  zh-TW: "無法結束檔案總管：%{error}"
   en: "Failed to terminate Explorer: %{error}"
 icon_cache.log.explorer_exit_timeout:
   zh-CN: "explorer 退出超时"
+  zh-TW: "等待檔案總管結束時逾時"
   en: "Explorer exit timed out"
 icon_cache.log.localappdata_unset:
   zh-CN: "LOCALAPPDATA 未设置"
+  zh-TW: "尚未設定 LOCALAPPDATA 環境變數"
   en: "LOCALAPPDATA environment variable not set"
 icon_cache.log.restart_explorer_failed:
   zh-CN: "重启 explorer 失败: %{error}"
+  zh-TW: "無法重新啟動檔案總管：%{error}"
   en: "Failed to restart Explorer: %{error}"
 icon_cache.log.delete_failed:
   zh-CN: "删除失败: %{path}"
+  zh-TW: "無法刪除：%{path}"
   en: "Failed to delete: %{path}"
 icon_cache.log.delete_reg_value_failed:
   zh-CN: "删除注册表值 %{value} 失败"
+  zh-TW: "無法刪除登錄值 %{value}"
   en: "Failed to delete registry value %{value}"
 
 # Common dialog buttons
 dialog.cancel:
   zh-CN: "取消"
+  zh-TW: "取消"
   en: "Cancel"
 
 # Memory card
 memory.unavailable:
   zh-CN: "无法读取内存信息"
+  zh-TW: "無法讀取記憶體資訊"
   en: "Unable to read memory info"
 memory.used_avail:
   zh-CN: "已用 %{used} · 可用 %{avail}"
+  zh-TW: "已使用 %{used} · 可用 %{avail}"
   en: "Used %{used} · Available %{avail}"
 
 # Debug log messages (keep bilingual for log readability)
 log.debug_enabled:
   zh-CN: "调试日志已启用，输出路径: %{path}"
+  zh-TW: "已啟用偵錯記錄，儲存位置：%{path}"
   en: "Debug logging enabled, output path: %{path}"
 
 # Window title
 app.title:
   zh-CN: "Memory Cleaner"
+  zh-TW: "Memory Cleaner"
   en: "Memory Cleaner"
+
+os.unsupported:
+  zh-CN: "%{name} 需要 Windows 8 或更高版本。"
+  zh-TW: "%{name} 需要 Windows 8 或更新版本才能執行。"
+  en: "%{name} requires Windows 8 or later."

@@ -50,7 +50,7 @@ Lite 构建的 `MemoryCleaner.exe` 大小为 **986 KB（1,009,664 字节）**；
 - **自动提权** — 启动时检测管理员权限，不足时触发 UAC 提升
 - **单实例** — 命名互斥量与唤醒事件；重复启动会激活已有实例并退出当前进程
 - **平台 UI 适配** — Windows 11 使用默认圆角；Windows 10 自动切换直角按钮、卡片、对话框等（build &lt; 22000）
-- **界面国际化** — 简体中文 / English，窗口行为对话框中可切换；默认「跟随系统」（通过 `GetUserDefaultUILanguage` 检测）
+- **界面国际化** — 繁體中文（台灣） / 简体中文 / English，窗口行为对话框中可切换；默认「跟随系统」（通过 `GetUserDefaultUILanguage` 检测）
 
 ## 系统要求
 
@@ -150,7 +150,7 @@ cargo run --release
 | `run_at_startup` | bool | `false` | 登录 Windows 后通过最高权限计划任务静默启动到托盘 |
 | `close_to_notification_area` | bool | `true` | 点击关闭时隐藏到托盘而非退出 |
 | `memory_areas` | u32 | `43` | 清理区域位掩码（各 `MemoryAreas` 标志位之和） |
-| `language` | string | `"auto"` | 界面语言：`auto`（跟随系统）、`zh-CN`、`en` |
+| `language` | string | `"auto"` | 界面语言：`auto`（跟随系统）、`zh-TW`、`zh-CN`、`en` |
 | `debug_logging` | bool | `false` | 将详细运行信息写入程序目录下的 `App.log` |
 | `show_optimization_notifications` | bool | `true` | 清理开始/完成时弹出 Windows Toast |
 | `cleanup_hotkey_enabled` | bool | `true` | 启用全局清理热键 |

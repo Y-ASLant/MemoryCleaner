@@ -83,6 +83,7 @@ impl MemoryCleanerApp {
         };
         use crate::ui::settings_page::render_window_behavior_dialog;
 
+        let notifications_blocked = crate::win32::notification::blocked_by_windows();
         self.cancel_cleanup_hotkey_recording(cx);
 
         let weak = cx.weak_entity();
@@ -99,7 +100,11 @@ impl MemoryCleanerApp {
                 .content({
                     let weak = weak.clone();
                     move |content, _window, cx| {
-                        content.child(render_window_behavior_dialog(weak.clone(), cx))
+                        content.child(render_window_behavior_dialog(
+                            weak.clone(),
+                            notifications_blocked,
+                            cx,
+                        ))
                     }
                 })
         });
