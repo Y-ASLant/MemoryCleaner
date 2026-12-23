@@ -54,6 +54,7 @@ const THRESHOLD_SPECS: &[(u32, &str)] = &[
 #[derive(Debug)]
 pub enum TrayCommand {
     RefreshTooltip,
+    Metrics(CpuNetworkSnapshot),
     Optimize,
     LowMemory,
     MenuAction(String),
@@ -110,6 +111,7 @@ struct MenuItems {
     taskbar_window: CheckMenuItem,
     open_config: MenuItem,
     lang_auto: CheckMenuItem,
+    lang_tw: CheckMenuItem,
     lang_zh: CheckMenuItem,
     lang_en: CheckMenuItem,
     thresholds: [CheckMenuItem; 5],
@@ -229,6 +231,11 @@ fn build_menu_items(settings: &Settings) -> MenuItems {
             t!("settings.language_auto"),
             settings.language == "auto",
         ),
+        lang_tw: check_item(
+            "lang_tw",
+            t!("settings.language_tw"),
+            settings.language == "zh-TW",
+        ),
         lang_zh: check_item(
             "lang_zh",
             t!("settings.language_zh"),
@@ -267,6 +274,7 @@ fn build_root_menu(items: &MenuItems) -> Menu {
     let _ = menu.append(&items.sub_auto);
 
     let _ = items.sub_language.append(&items.lang_auto);
+    let _ = items.sub_language.append(&items.lang_tw);
     let _ = items.sub_language.append(&items.lang_zh);
     let _ = items.sub_language.append(&items.lang_en);
     let _ = items.sub_settings.append(&items.run_at_startup);
@@ -303,7 +311,7 @@ pub fn sync_menu(settings: &Settings) {
             .auto_cleanup
             .set_checked(settings.auto_cleanup_enabled);
 
-        items.notifications.set_text(t!("tray.notifications"));
+        items.notifications.set_text(notification_label());
         items
             .notifications
             .set_checked(settings.show_optimization_notifications);
@@ -322,9 +330,11 @@ pub fn sync_menu(settings: &Settings) {
             .set_checked(settings.show_taskbar_window);
 
         items.lang_auto.set_text(t!("settings.language_auto"));
+        items.lang_tw.set_text(t!("settings.language_tw"));
         items.lang_zh.set_text(t!("settings.language_zh"));
         items.lang_en.set_text(t!("settings.language_en"));
         items.lang_auto.set_checked(settings.language == "auto");
+        items.lang_tw.set_checked(settings.language == "zh-TW");
         items.lang_zh.set_checked(settings.language == "zh-CN");
         items.lang_en.set_checked(settings.language == "en");
 
@@ -487,6 +497,14 @@ pub fn format_memory_tooltip(
     lines.join("\n")
 }
 
+fn notification_label() -> String {
+    if crate::win32::notification::blocked_by_windows() {
+        t!("notification.blocked").to_string()
+    } else {
+        t!("tray.notifications").to_string()
+    }
+}
+
 fn install_event_handlers(tx: CommandTx) {
     TrayIconEvent::set_event_handler(Some({
         let tx = tx.clone();
@@ -497,6 +515,15 @@ fn install_event_handlers(tx: CommandTx) {
                 ..
             } => {
                 let _ = tx.send(TrayCommand::Optimize);
+            }
+            // tray-icon dispatches this on the tray thread before showing its native menu.
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } => {
+                let label = notification_label();
+                with_tray_mut(|tray| tray.items.notifications.set_text(label));
             }
             TrayIconEvent::Enter { .. } => {
                 let _ = tx.send(TrayCommand::RefreshTooltip);
@@ -546,10 +573,13 @@ where
 
     loop {
         // 菜单模态期间 metrics 会堆积；合并 RefreshTooltip，松手后只刷一次。
-        let mut refresh = false;
+        let mut refresh = None;
         while let Ok(command) = command_rx.try_recv() {
             match command {
-                TrayCommand::RefreshTooltip => refresh = true,
+                TrayCommand::RefreshTooltip => {
+                    refresh.get_or_insert(command);
+                }
+                TrayCommand::Metrics(_) => refresh = Some(command),
                 TrayCommand::Quit => {
                     on_command(command);
                     return;
@@ -557,8 +587,8 @@ where
                 other => on_command(other),
             }
         }
-        if refresh {
-            on_command(TrayCommand::RefreshTooltip);
+        if let Some(command) = refresh {
+            on_command(command);
         }
 
         unsafe {
@@ -583,6 +613,26 @@ where
 mod tests {
     use super::*;
     use crate::locale::with_locale;
+
+    #[test]
+    fn traditional_chinese_menu_has_one_selected_language() {
+        crate::locale::with_locale("zh-TW", || {
+            let settings = super::Settings {
+                language: "zh-TW".into(),
+                ..Default::default()
+            };
+            let items = super::build_menu_items(&settings);
+            let _root = super::build_root_menu(&items);
+            assert_eq!(items.sub_language.items().len(), 4);
+            assert_eq!(items.lang_tw.text(), "繁體中文（台灣）");
+            assert!(items.lang_tw.is_checked());
+            assert!(!items.lang_auto.is_checked());
+            assert!(!items.lang_zh.is_checked());
+            assert!(!items.lang_en.is_checked());
+            assert_eq!(items.taskbar_window.text(), "工作列監控視窗");
+            assert_eq!(items.optimize.text(), "立即清理");
+        });
+    }
 
     #[test]
     fn tooltip_lists_memory_cpu_and_network() {

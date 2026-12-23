@@ -25,7 +25,6 @@ const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Runtime {
     settings: Settings,
     command_tx: CommandTx,
-    metrics_sampler: SystemMetricsSampler,
     physical: MemorySection,
     virtual_mem: MemorySection,
     system_working_set: Option<SystemWorkingSet>,
@@ -46,7 +45,6 @@ impl Runtime {
         let runtime = Arc::new(Mutex::new(Self {
             settings,
             command_tx,
-            metrics_sampler: SystemMetricsSampler::new(),
             physical,
             virtual_mem,
             system_working_set: None,
@@ -90,7 +88,10 @@ impl Runtime {
     fn dispatch(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::Optimize => self.run_optimize(),
-            TrayCommand::RefreshTooltip => {
+            TrayCommand::RefreshTooltip | TrayCommand::Metrics(_) => {
+                if let TrayCommand::Metrics(sample) = command {
+                    self.cpu_network = sample;
+                }
                 self.refresh_stats();
                 self.sync_tray_tooltip();
                 self.sync_taskbar_window();
@@ -146,6 +147,7 @@ impl Runtime {
             }
             "open_config" => open_config_dir(),
             "lang_auto" => self.set_language("auto"),
+            "lang_tw" => self.set_language("zh-TW"),
             "lang_zh" => self.set_language("zh-CN"),
             "lang_en" => self.set_language("en"),
             "threshold_0" => self.set_threshold(0),
@@ -250,8 +252,6 @@ impl Runtime {
                 self.virtual_mem = MemorySection::unavailable(&t!("memory.virtual"));
             }
         }
-        let _ = self.metrics_sampler.refresh();
-        self.cpu_network = self.metrics_sampler.snapshot();
     }
 
     fn sync_tray_tooltip(&self) {
@@ -306,11 +306,11 @@ impl Runtime {
         self.is_optimizing = true;
         tray::start_spin();
 
-        let _ = thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("optimize".into())
             .spawn(move || {
                 if notify {
-                    let _ = win32::notification::show(
+                    show_notification(
                         &t!("notification.optimize_start_title"),
                         &t!("notification.optimize_start_body"),
                     );
@@ -360,12 +360,28 @@ impl Runtime {
                 crate::log::write(&format!("[optimize] result: {status}"));
 
                 if notify {
-                    let _ = win32::notification::show(&t!("notification.optimize_title"), &status);
+                    let (title, body) = crate::messages::cleanup_toast(
+                        &completed_refs,
+                        &errors_refs,
+                        &effect_detail,
+                    );
+                    show_notification(&title, &body);
                 }
 
                 tray::stop_spin();
                 let _ = command_tx.send(TrayCommand::OptimizeFinished);
             });
+        if let Err(error) =
+            check_worker_start(&mut self.is_optimizing, worker.map(drop), tray::stop_spin)
+        {
+            crate::log_msg(&format!("[optimize] worker start failed: {error}"));
+            if notify {
+                show_notification(
+                    &t!("notification.result_title"),
+                    &t!("notification.worker_failed"),
+                );
+            }
+        }
     }
 
     fn on_optimize_finished(&mut self) {
@@ -457,22 +473,45 @@ fn open_config_dir() {
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
+fn check_worker_start(
+    busy: &mut bool,
+    result: std::io::Result<()>,
+    stop_spin: impl FnOnce(),
+) -> std::io::Result<()> {
+    result.inspect_err(|_| {
+        *busy = false;
+        stop_spin();
+    })
+}
+
+fn show_notification(title: &str, body: &str) {
+    if let Err(error) = win32::notification::show(title, body) {
+        crate::log_msg(&format!("[notification] {error:#}"));
+    }
+}
+
 fn spawn_metrics_loop(command_tx: CommandTx) {
-    let _ = thread::Builder::new()
+    if let Err(error) = thread::Builder::new()
         .name("metrics".into())
         .spawn(move || {
-            // 首包尽快：基线后短等再采一次真实差分。
+            // Only this thread samples counters. Hover and cleanup reuse the latest reading.
+            let mut sampler = SystemMetricsSampler::new();
+            sampler.refresh();
             thread::sleep(Duration::from_millis(200));
-            if command_tx.send(TrayCommand::RefreshTooltip).is_err() {
-                return;
-            }
             loop {
-                thread::sleep(METRICS_INTERVAL);
-                if command_tx.send(TrayCommand::RefreshTooltip).is_err() {
+                sampler.refresh();
+                if command_tx
+                    .send(TrayCommand::Metrics(sampler.snapshot()))
+                    .is_err()
+                {
                     break;
                 }
+                thread::sleep(METRICS_INTERVAL);
             }
-        });
+        })
+    {
+        crate::log_msg(&format!("[metrics] worker start failed: {error}"));
+    }
 }
 
 fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
@@ -490,4 +529,25 @@ fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
                 thread::sleep(sleep_for);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_worker_start_resets_busy_state_and_allows_retry() {
+        let mut busy = true;
+        let mut stopped = false;
+        assert!(
+            check_worker_start(&mut busy, Err(std::io::Error::other("no threads")), || {
+                stopped = true
+            })
+            .is_err()
+        );
+        assert!(!busy && stopped);
+        busy = true;
+        assert!(check_worker_start(&mut busy, Ok(()), || panic!("early stop")).is_ok());
+        assert!(busy);
+    }
 }

@@ -20,7 +20,7 @@ pub struct Settings {
     pub memory_areas: u32,
     /// 内存清理完成时弹出 Windows 通知。
     pub show_optimization_notifications: bool,
-    /// 界面语言："auto"、"zh-CN" 或 "en"。
+    /// 界面语言："auto"、"zh-CN"、"zh-TW" 或 "en"。
     pub language: String,
     /// 将调试输出写入可执行文件旁的 `App.log`。
     pub debug_logging: bool,
@@ -201,20 +201,26 @@ impl Settings {
 
     /// 落盘用：带中英注释的完整 settings.toml 文本。
     fn to_toml_documented(&self) -> String {
+        let traditional = self.effective_locale() == "zh-TW";
         let mut out = String::with_capacity(1600);
         out.push_str("# ");
         out.push_str(Self::TOML_COMMENT_MARKER);
         out.push('\n');
-        out.push_str(
+        out.push_str(if traditional {
+            "# 每個設定項目依序提供中文及英文說明。從系統匣修改設定時，會重新寫入整份設定檔並保留此註解格式。\n\
+# Per key: Chinese line, then English. Tray edits rewrite the whole file (comments kept).\n\
+# 以下項目只能在 TOML 設定檔修改，修改後需重新啟動程式：cleanup_hotkey、taskbar_font_point_size。\n\
+# TOML-only (restart required): cleanup_hotkey, taskbar_font_point_size.\n\n"
+        } else {
             "# 每项：上一行中文说明，下一行 English。托盘改设置会整文件覆盖并保留本注释格式。\n\
 # Per key: Chinese line, then English. Tray edits rewrite the whole file (comments kept).\n\
 # 仅 toml 可改且需重启：cleanup_hotkey、taskbar_font_point_size。\n\
-# TOML-only (restart required): cleanup_hotkey, taskbar_font_point_size.\n\n",
-        );
+# TOML-only (restart required): cleanup_hotkey, taskbar_font_point_size.\n\n"
+        });
 
-        fn push_entry(out: &mut String, zh: &str, en: &str, key: &str, value: &str) {
+        let mut push_entry = |zh: &str, tw: &str, en: &str, key: &str, value: &str| {
             out.push_str("# ");
-            out.push_str(zh);
+            out.push_str(if traditional { tw } else { zh });
             out.push('\n');
             out.push_str("# ");
             out.push_str(en);
@@ -223,84 +229,84 @@ impl Settings {
             out.push_str(" = ");
             out.push_str(value);
             out.push_str("\n\n");
-        }
+        };
 
         let b = |v: bool| if v { "true" } else { "false" };
         let s = |v: &str| toml::Value::String(v.to_string()).to_string();
 
         push_entry(
-            &mut out,
             "登录后最高权限计划任务，仅托盘启动",
+            "登入後透過工作排程器以最高權限啟動，並常駐系統匣。",
             "Highest-privilege logon task; tray only",
             "run_at_startup",
             b(self.run_at_startup),
         );
         push_entry(
-            &mut out,
             "清理区域位掩码（见 README；待机列表两项互斥）",
+            "清理項目位元遮罩（詳見 README，兩種待命清單只能擇一）。",
             "Cleanup area bitmask (see README; standby variants mutually exclusive)",
             "memory_areas",
             &self.memory_areas.to_string(),
         );
         push_entry(
-            &mut out,
-            "清理完成时弹出 Windows Toast 通知",
-            "Windows toast when cleanup finishes",
+            "清理开始和结束时弹出 Windows Toast 通知",
+            "開始及結束清理時顯示 Windows 通知。",
+            "Windows toast when cleanup starts and finishes",
             "show_optimization_notifications",
             b(self.show_optimization_notifications),
         );
         push_entry(
-            &mut out,
-            "界面语言：auto / zh-CN / en（auto 跟系统 UI）",
-            "UI language: auto / zh-CN / en (auto follows system UI)",
+            "界面语言：auto / zh-TW / zh-CN / en（auto 跟系统 UI）",
+            "介面語言可設為 auto、zh-TW、zh-CN 或 en，auto 代表跟隨系統。",
+            "UI language: auto / zh-TW / zh-CN / en (auto follows system UI)",
             "language",
             &s(&self.language),
         );
         push_entry(
-            &mut out,
             "调试日志写入 exe 旁 App.log（单文件 ≤ 2 MiB）",
+            "偵錯記錄儲存在執行檔旁的 App.log，單一檔案上限為 2 MiB。",
             "Debug log to App.log beside the exe (single file ≤ 2 MiB)",
             "debug_logging",
             b(self.debug_logging),
         );
         push_entry(
-            &mut out,
             "启用全局清理热键（RegisterHotKey）",
+            "啟用全域清理快速鍵（RegisterHotKey）。",
             "Enable global cleanup hotkey (RegisterHotKey)",
             "cleanup_hotkey_enabled",
             b(self.cleanup_hotkey_enabled),
         );
         push_entry(
-            &mut out,
             "热键组合，如 Ctrl+Alt+C；仅 toml，改完需重启",
+            "快速鍵組合，例如 Ctrl+Alt+C。只能在 TOML 設定檔修改，修改後需重新啟動程式。",
             "Hotkey chord e.g. Ctrl+Alt+C; TOML-only, restart required",
             "cleanup_hotkey",
             &s(&self.cleanup_hotkey),
         );
         push_entry(
-            &mut out,
             "自动清理总开关（默认开；低内存通知 + 阈值轮询）",
+            "自動清理總開關（預設開啟），包含記憶體不足通知及使用率檢查。",
             "Auto-cleanup master switch (default on; low-memory notify + threshold poll)",
             "auto_cleanup_enabled",
             b(self.auto_cleanup_enabled),
         );
         push_entry(
-            &mut out,
             "物理内存占用阈值 0–100；0 表示不按阈值触发",
+            "實體記憶體使用率門檻為 0 到 100。設為 0 時停用門檻觸發。",
             "Physical memory usage threshold 0–100; 0 disables threshold triggers",
             "auto_cleanup_threshold",
             &self.auto_cleanup_threshold.to_string(),
         );
         push_entry(
-            &mut out,
             "在系统任务栏显示 ↑/↓/CPU/RAM 指标条",
+            "在工作列顯示上傳、下載速度及 CPU、記憶體使用率。",
             "Show ↑/↓/CPU/RAM metrics strip on the taskbar",
             "show_taskbar_window",
             b(self.show_taskbar_window),
         );
         push_entry(
-            &mut out,
             "任务栏字体磅值（整数 pt，5–72，默认 10）；仅 toml，改完需重启",
+            "工作列字型大小為 5 到 72 點的整數，預設為 10 點。只能在 TOML 設定檔修改，修改後需重新啟動程式。",
             "Taskbar font size in integer pt (5–72, default 10); TOML-only, restart required",
             "taskbar_font_point_size",
             &self.taskbar_font_point_size.to_string(),
@@ -324,7 +330,7 @@ impl Settings {
     }
 
     fn normalize_language(&mut self) {
-        if !matches!(self.language.as_str(), "auto" | "zh-CN" | "en") {
+        if !matches!(self.language.as_str(), "auto" | "zh-CN" | "zh-TW" | "en") {
             self.language = "auto".into();
         }
     }
@@ -402,6 +408,7 @@ impl Settings {
     pub fn effective_locale(&self) -> &'static str {
         match self.language.as_str() {
             "zh-CN" => "zh-CN",
+            "zh-TW" => "zh-TW",
             "en" => "en",
             _ => crate::win32::os::system_ui_locale(),
         }
@@ -454,7 +461,11 @@ mod tests {
         assert!(Settings::toml_missing_known_keys(
             "run_at_startup = false\n"
         ));
-        let full = Settings::default().to_toml_documented();
+        let full = Settings {
+            language: "zh-CN".into(),
+            ..Settings::default()
+        }
+        .to_toml_documented();
         assert!(!Settings::toml_missing_known_keys(&full));
         assert!(full.contains(Settings::TOML_COMMENT_MARKER));
         assert!(full.contains("任务栏字体磅值"));
@@ -607,7 +618,17 @@ available_after = 2
     #[test]
     fn effective_locale_auto_returns_supported_locale() {
         let settings = Settings::default();
-        assert!(matches!(settings.effective_locale(), "zh-CN" | "en"));
+        assert!(matches!(
+            settings.effective_locale(),
+            "zh-CN" | "zh-TW" | "en"
+        ));
+    }
+
+    #[test]
+    fn traditional_chinese_survives_normalization() {
+        let settings = Settings::from_toml(r#"language = "zh-TW""#);
+        assert_eq!(settings.language, "zh-TW");
+        assert_eq!(settings.effective_locale(), "zh-TW");
     }
 
     #[test]
