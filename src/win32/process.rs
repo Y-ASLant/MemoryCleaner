@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, GetLastError, WIN32_ERROR,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -19,6 +19,12 @@ use windows::Win32::System::Threading::{
 
 use crate::memory::MemoryStatus;
 use crate::win32::handle::OwnedWin32Handle;
+
+const FACILITY_WIN32: u32 = 7;
+
+fn hresult_from_win32(error: WIN32_ERROR) -> windows::core::HRESULT {
+    windows::core::HRESULT::from_components(1, FACILITY_WIN32, error.0 & 0xffff)
+}
 
 /// 排除列表下拉用的运行中进程条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +125,7 @@ where
         (*entry.as_mut_ptr()).dwSize = size_of::<PROCESSENTRY32W>() as u32;
 
         if let Err(error) = Process32FirstW(snapshot.raw(), entry.as_mut_ptr()) {
-            if error.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+            if error.code() == hresult_from_win32(ERROR_NO_MORE_FILES) {
                 return Ok(());
             }
             return Err(error).context("Process32FirstW");
@@ -130,7 +136,7 @@ where
                 break;
             }
             if let Err(error) = Process32NextW(snapshot.raw(), entry.as_mut_ptr()) {
-                if error.code() == windows::core::HRESULT::from_win32(ERROR_NO_MORE_FILES.0) {
+                if error.code() == hresult_from_win32(ERROR_NO_MORE_FILES) {
                     break;
                 }
                 return Err(error).context("Process32NextW");
@@ -219,18 +225,12 @@ pub fn empty_working_sets_except(excluded: &[String]) -> Result<()> {
             match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid) }
             {
                 Ok(handle) => unsafe { OwnedWin32Handle::from_raw(handle) },
-                Err(error)
-                    if error.code()
-                        == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) =>
-                {
+                Err(error) if error.code() == hresult_from_win32(ERROR_ACCESS_DENIED) => {
                     access_denied += 1;
                     return false;
                 }
                 // 快照与打开句柄之间进程可能已退出。
-                Err(error)
-                    if error.code()
-                        == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0) =>
-                {
+                Err(error) if error.code() == hresult_from_win32(ERROR_INVALID_PARAMETER) => {
                     return false;
                 }
                 Err(error) => {

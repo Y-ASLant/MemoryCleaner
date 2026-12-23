@@ -352,11 +352,9 @@ fn install_event_handlers(tx: Sender<TrayCommand>) {
         }
     }));
 
-    MenuEvent::set_event_handler(Some({
-        move |event: MenuEvent| {
-            let _ = tx.send(TrayCommand::MenuAction(event.id().0.clone()));
-        }
-    }));
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
+        let _ = tx.send(TrayCommand::MenuAction(event.id().0.clone()));
+    })));
 }
 
 fn load_icon_source() -> RgbaImage {

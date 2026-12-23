@@ -91,9 +91,6 @@ fn detail(entry: &CleanupHistoryEntry) -> String {
 fn failure_text(detail: &str) -> (String, Option<String>) {
     // Saved history contains the area label in the language used at cleanup time.
     // Localize it on display, leaving the original OS diagnostics intact.
-    if &*rust_i18n::locale() != "zh-TW" {
-        return (detail.to_owned(), None);
-    }
     let Some((label, diagnostic)) = detail.split_once(": ") else {
         return (detail.to_owned(), None);
     };
@@ -225,14 +222,23 @@ mod tests {
     use super::failure_text;
 
     #[test]
-    fn failure_keeps_diagnostics_and_translates_old_area_names() {
-        crate::locale::with_locale("zh-TW", || {
-            for area in ["待机列表", "Standby List", "待命清單"] {
-                let (text, tip) = failure_text(&format!("{area}: Access denied (0x80070005)"));
-                assert!(text.starts_with("待命清單清理失敗"));
-                assert!(!text.contains("Access denied"));
+    fn failure_translates_old_area_names_to_active_locale() {
+        for (locale, expected_summary) in [
+            ("zh-TW", "待命清單清理失敗，權限不足。"),
+            ("zh-CN", "待机列表清理失败，权限不足。"),
+            ("en", "Insufficient permissions to clean Standby List."),
+        ] {
+            crate::locale::with_locale(locale, || {
+                let (text, tip) = failure_text("待机列表: Access denied (0x80070005)");
+                assert_eq!(text, expected_summary);
                 assert!(tip.unwrap().contains("Access denied (0x80070005)"));
-            }
+            });
+        }
+    }
+
+    #[test]
+    fn failure_leaves_unrecognized_details_unchanged() {
+        crate::locale::with_locale("zh-TW", || {
             assert_eq!(failure_text("custom error"), ("custom error".into(), None));
         });
     }

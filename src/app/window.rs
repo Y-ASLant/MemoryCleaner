@@ -22,7 +22,7 @@ pub fn window_min_size() -> Size<Pixels> {
 pub fn window_options(expanded: bool, cx: &App) -> WindowOptions {
     WindowOptions {
         titlebar: Some(TitleBar::title_bar_options()),
-        window_bounds: Some(WindowBounds::centered(window_size(expanded), cx)),
+        window_bounds: Some(WindowBounds::centered(None, window_size(expanded), cx)),
         is_resizable: false,
         window_min_size: Some(window_min_size()),
         ..Default::default()
@@ -32,7 +32,7 @@ pub fn window_options(expanded: bool, cx: &App) -> WindowOptions {
 pub struct AppEntityHolder(pub Entity<MemoryCleanerApp>);
 impl Global for AppEntityHolder {}
 
-pub fn open_main_window(
+pub async fn open_main_window(
     cx: &mut AsyncApp,
     settings: Settings,
     command_tx: std::sync::mpsc::Sender<TrayCommand>,
@@ -40,21 +40,23 @@ pub fn open_main_window(
     launch_hidden: bool,
 ) -> Result<()> {
     let options = cx.update(|app| window_options(false, app));
-    let (handle, app_entity) = cx.update(|cx| {
-        gpui_kit::open_window(options, cx, |window, cx| {
-            window.set_window_title(crate::version::APP_NAME);
+    let (handle, app_entity) = cx
+        .update(|cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title(crate::version::APP_NAME);
 
-            let app_entity = cx.new(|cx| {
-                MemoryCleanerApp::new(window, cx, settings, command_tx, tray_rx, launch_hidden)
-            });
-            let _ = win32::window::remove_maximize_button(window);
-            crate::ui::theme::init_light_theme(window, cx);
-            if !launch_hidden {
-                window.activate_window();
-            }
-            app_entity
+                let app_entity = cx.new(|cx| {
+                    MemoryCleanerApp::new(window, cx, settings, command_tx, tray_rx, launch_hidden)
+                });
+                let _ = win32::window::remove_maximize_button(window);
+                crate::ui::theme::init_light_theme(window, cx);
+                if !launch_hidden {
+                    window.activate_window();
+                }
+                app_entity
+            })
         })
-    })?;
+        .await?;
     if launch_hidden {
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
@@ -153,20 +155,23 @@ impl MemoryCleanerApp {
             // 避免异步间隙内设置变更导致高度过时。
             let expanded = entity.update(cx, |app, _| app.settings_expanded);
             let options = cx.update(|app| window_options(expanded, app));
-            let opened = cx.update(|cx| {
-                gpui_kit::open_window(options, cx, |window, cx| {
-                    entity.update(cx, |app, cx| {
-                        app.refresh_memory_with_animation(false);
-                        app.attach_window(window, cx, false);
-                        app.window_opening = false;
-                    });
-                    window.set_window_title(crate::version::APP_NAME);
-                    let _ = win32::window::remove_maximize_button(window);
-                    crate::ui::theme::init_light_theme(window, cx);
-                    window.activate_window();
-                    entity.clone()
+            let entity_for_window = entity.clone();
+            let opened = cx
+                .update(|cx| {
+                    gpui_kit::open_window(options, cx, move |window, cx| {
+                        entity_for_window.update(cx, |app, cx| {
+                            app.refresh_memory_with_animation(false);
+                            app.attach_window(window, cx, false);
+                            app.window_opening = false;
+                        });
+                        window.set_window_title(crate::version::APP_NAME);
+                        let _ = win32::window::remove_maximize_button(window);
+                        crate::ui::theme::init_light_theme(window, cx);
+                        window.activate_window();
+                        entity_for_window.clone()
+                    })
                 })
-            });
+                .await;
 
             if opened.is_err() {
                 entity.update(cx, |app, _| {
