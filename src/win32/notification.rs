@@ -42,7 +42,10 @@ fn create_notifier() -> Result<windows::UI::Notifications::ToastNotifier> {
             std::mem::transmute_copy(&app_id),
             &mut result,
         )
-        .and_then(|| windows::core::Type::from_abi(result))
+        .ok()?;
+        Ok::<windows::UI::Notifications::ToastNotifier, windows::core::Error>(
+            windows::UI::Notifications::ToastNotifier::from_raw(result),
+        )
     }
     .context("CreateToastNotifierWithId failed")?;
     Ok(notifier)
@@ -96,7 +99,8 @@ pub fn show(title: &str, body: &str) -> Result<()> {
                 doc.as_raw(),
                 &mut result,
             )
-            .and_then(|| windows::core::Type::from_abi(result))
+            .ok()?;
+            Ok::<ToastNotification, windows::core::Error>(ToastNotification::from_raw(result))
         }
         .context("CreateToastNotification failed")?;
         let notifier = create_notifier()?;

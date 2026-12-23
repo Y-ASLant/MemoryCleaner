@@ -25,6 +25,7 @@ const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Runtime {
     settings: Settings,
     command_tx: CommandTx,
+    metrics_sampler: Option<SystemMetricsSampler>,
     physical: MemorySection,
     virtual_mem: MemorySection,
     system_working_set: Option<SystemWorkingSet>,
@@ -45,6 +46,7 @@ impl Runtime {
         let runtime = Arc::new(Mutex::new(Self {
             settings,
             command_tx,
+            metrics_sampler: None,
             physical,
             virtual_mem,
             system_working_set: None,
@@ -63,7 +65,13 @@ impl Runtime {
             guard.sync_tray();
         }
 
-        spawn_metrics_loop(metrics_tx);
+        if !spawn_metrics_loop(metrics_tx) {
+            let mut guard = lock(&runtime);
+            guard.metrics_sampler = Some(SystemMetricsSampler::new());
+            guard.refresh_metrics();
+            guard.sync_tray_tooltip();
+            guard.sync_taskbar_window();
+        }
         spawn_threshold_loop(Arc::clone(&runtime));
         runtime
     }
@@ -241,6 +249,7 @@ impl Runtime {
     }
 
     fn refresh_stats(&mut self) {
+        self.refresh_metrics();
         self.system_working_set = SystemWorkingSet::query().ok();
         match sections_from_status() {
             Ok((physical, virtual_mem)) => {
@@ -252,6 +261,14 @@ impl Runtime {
                 self.virtual_mem = MemorySection::unavailable(&t!("memory.virtual"));
             }
         }
+    }
+
+    fn refresh_metrics(&mut self) {
+        let Some(sampler) = self.metrics_sampler.as_mut() else {
+            return;
+        };
+        sampler.refresh();
+        self.cpu_network = sampler.snapshot();
     }
 
     fn sync_tray_tooltip(&self) {
@@ -490,7 +507,7 @@ fn show_notification(title: &str, body: &str) {
     }
 }
 
-fn spawn_metrics_loop(command_tx: CommandTx) {
+fn spawn_metrics_loop(command_tx: CommandTx) -> bool {
     if let Err(error) = thread::Builder::new()
         .name("metrics".into())
         .spawn(move || {
@@ -511,7 +528,9 @@ fn spawn_metrics_loop(command_tx: CommandTx) {
         })
     {
         crate::log_msg(&format!("[metrics] worker start failed: {error}"));
+        return false;
     }
+    true
 }
 
 fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
