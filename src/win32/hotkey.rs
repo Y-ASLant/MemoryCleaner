@@ -16,14 +16,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_DESTROY, WM_HOTKEY, WNDCLASSW,
 };
 
-use crate::settings::Settings;
 use crate::tray::{CommandTx, TrayCommand};
 
 const HOTKEY_ID_OPTIMIZE: i32 = 1;
 const WM_APP_SHUTDOWN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 1;
 
 static COMMAND_TX: OnceLock<CommandTx> = OnceLock::new();
-static SERVICE: OnceLock<Mutex<HotkeyService>> = OnceLock::new();
+static SERVICE: Mutex<HotkeyService> = Mutex::new(HotkeyService { worker: None });
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 /// 解析后的全局热键组合，供 `RegisterHotKey` 使用。
@@ -164,15 +163,14 @@ struct HotkeyService {
 }
 
 impl HotkeyService {
-    fn apply(&mut self, settings: &Settings) -> Result<()> {
-        if !settings.cleanup_hotkey_enabled {
+    fn apply(&mut self, chord: Option<&str>) -> Result<()> {
+        let Some(chord) = chord else {
             self.worker = None;
             crate::log_msg("[hotkey] disabled");
             return Ok(());
-        }
+        };
 
-        let binding =
-            HotkeyBinding::parse(&settings.cleanup_hotkey).context("invalid hotkey chord")?;
+        let binding = HotkeyBinding::parse(chord).context("invalid hotkey chord")?;
         if self
             .worker
             .as_ref()
@@ -183,7 +181,7 @@ impl HotkeyService {
 
         let worker = spawn_hotkey_worker(binding)?;
         self.worker = Some(worker);
-        crate::log_msg(&format!("[hotkey] registered {}", settings.cleanup_hotkey));
+        crate::log_msg(&format!("[hotkey] registered {chord}"));
         Ok(())
     }
 }
@@ -238,16 +236,15 @@ pub fn bind_command_sender(tx: CommandTx) {
     let _ = COMMAND_TX.set(tx);
 }
 
-pub fn sync(settings: &Settings) -> Result<()> {
-    if settings.cleanup_hotkey_enabled && COMMAND_TX.get().is_none() {
+pub fn sync(chord: Option<&str>) -> Result<()> {
+    if chord.is_some() && COMMAND_TX.get().is_none() {
         bail!("hotkey command channel unavailable");
     }
 
     SERVICE
-        .get_or_init(|| Mutex::new(HotkeyService { worker: None }))
         .lock()
-        .expect("hotkey service mutex poisoned")
-        .apply(settings)
+        .map_err(|_| anyhow::anyhow!("hotkey service mutex poisoned"))?
+        .apply(chord)
 }
 
 fn run_hotkey_setup(binding: HotkeyBinding) -> Result<HWND> {
@@ -365,58 +362,48 @@ mod tests {
     #[cfg(target_os = "windows")]
     fn rebinding_preserves_old_registration_on_collision_and_skips_equivalent_chords() {
         let candidates = || {
-            ('0'..='9').chain('A'..='Z').map(|key| Settings {
-                cleanup_hotkey_enabled: true,
-                cleanup_hotkey: format!("Ctrl+Alt+Shift+{key}"),
-                ..Default::default()
-            })
+            ('0'..='9')
+                .chain('A'..='Z')
+                .map(|key| format!("Ctrl+Alt+Shift+{key}"))
         };
         let mut service = HotkeyService { worker: None };
         let original = candidates()
-            .find(|settings| service.apply(settings).is_ok())
+            .find(|chord| service.apply(Some(chord)).is_ok())
             .expect("an uncommon hotkey must be available for the test");
-        let original_binding = HotkeyBinding::parse(&original.cleanup_hotkey).unwrap();
+        let original_binding = HotkeyBinding::parse(&original).unwrap();
 
         // 单独的 RAII worker 在整个测试期间占用冲突组合。
         // 两个 worker 均不绑定 COMMAND_TX，也不合成热键/清理命令。
         let (conflicting, _reservation) = candidates()
-            .find_map(|settings| {
-                let binding = HotkeyBinding::parse(&settings.cleanup_hotkey).unwrap();
+            .find_map(|chord| {
+                let binding = HotkeyBinding::parse(&chord).unwrap();
                 spawn_hotkey_worker(binding)
                     .ok()
-                    .map(|worker| (settings, worker))
+                    .map(|worker| (chord, worker))
             })
             .expect("a second uncommon hotkey must be available for the test");
 
-        assert!(service.apply(&conflicting).is_err());
+        assert!(service.apply(Some(&conflicting)).is_err());
         assert!(
             spawn_hotkey_worker(original_binding).is_err(),
             "the original chord must remain registered after a collision"
         );
 
-        let mut equivalent = original.clone();
-        equivalent.cleanup_hotkey = format!(
+        let equivalent = format!(
             "shift + ALT + control + {}",
-            original
-                .cleanup_hotkey
-                .rsplit('+')
-                .next()
-                .unwrap()
-                .to_ascii_lowercase()
+            original.rsplit('+').next().unwrap().to_ascii_lowercase()
         );
         service
-            .apply(&equivalent)
+            .apply(Some(&equivalent))
             .expect("an equivalent binding must be a no-op");
 
-        equivalent.cleanup_hotkey = "invalid".into();
-        assert!(service.apply(&equivalent).is_err());
+        assert!(service.apply(Some("invalid")).is_err());
         assert!(
             spawn_hotkey_worker(original_binding).is_err(),
             "invalid settings must not unregister the original chord"
         );
 
-        equivalent.cleanup_hotkey_enabled = false;
-        service.apply(&equivalent).expect("disabling must succeed");
+        service.apply(None).expect("disabling must succeed");
         let _released = spawn_hotkey_worker(original_binding)
             .expect("disabling must release the original chord");
     }

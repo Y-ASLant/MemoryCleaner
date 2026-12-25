@@ -44,6 +44,8 @@ Artifact: `target/release/MemoryCleanerLite.exe`
 | `show_taskbar_window` | bool | `true` | Taskbar metrics strip |
 | `taskbar_font_point_size` | u32 | `10` | Taskbar font size in integer pt (5–72) |
 
+Restart to apply manual edits. Tray changes update only the selected settings. Exiting does not rewrite the file. If parsing fails, the original file is kept and defaults are used until restart. Changes cannot be saved until the file is fixed.
+
 Unrecognized keys are ignored on load and dropped on save. First run, missing keys, or a file without the standard comment header writes a full default set with bilingual comments for manual editing.
 
 ## Development

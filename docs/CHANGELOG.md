@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 保留运行期间手改的配置；配置解析失败时不再用默认值覆盖原文件。
+- 自动清理全部失败时不进入冷却。修改阈值后重新计数，不重复触发同一次低内存通知。
+- 热键注册失败时托盘不再显示已启用；指标线程启动失败时仍定时刷新。
+- 修复裁剪含中文的日志、读取超长 `APPDATA` 路径时可能发生的崩溃。
+
 ## [1.1.0] - 2026-11-22
 
 ### 变更
@@ -40,6 +47,13 @@
 **Memory Cleaner Lite**. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Fixed
+
+- Preserve manual settings edits while running and keep malformed configuration files intact.
+- Skip cooldown when all automatic cleanup steps fail. Changing the threshold resets consecutive readings without retriggering the same low-memory notification.
+- Leave unavailable hotkeys unchecked and keep refreshing metrics if the sampling thread fails to start.
+- Prevent crashes when trimming multibyte log entries or reading a long `APPDATA` path.
 
 ## [1.1.0] - 2026-11-22
 

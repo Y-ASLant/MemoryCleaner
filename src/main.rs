@@ -57,9 +57,9 @@ fn main() {
         win32::taskbar_window::set_enabled(settings.show_taskbar_window);
     }
 
-    let runtime = Runtime::start(settings, command_tx);
+    let (runtime, fallback_interval) = Runtime::start(settings, command_tx);
 
-    tray::run_loop(command_rx, |command| {
+    tray::run_loop(command_rx, fallback_interval, |command| {
         Runtime::handle_command(&runtime, command);
     });
 }

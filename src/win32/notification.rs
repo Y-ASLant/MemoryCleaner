@@ -113,7 +113,7 @@ pub fn show(title: &str, body: &str) -> Result<()> {
 }
 
 fn ensure_start_menu_shortcut() -> Result<()> {
-    let shortcut_path = start_menu_shortcut_path()?;
+    let shortcut_path = start_menu_shortcut_path(std::env::var_os("APPDATA"))?;
     let exe = std::env::current_exe().context("current_exe failed")?;
     if shortcut_path.is_file() && shortcut_target_matches(&shortcut_path, &exe) {
         return Ok(());
@@ -188,19 +188,10 @@ fn read_shortcut_target(shortcut_path: &Path) -> Result<PathBuf> {
     })
 }
 
-fn start_menu_shortcut_path() -> Result<PathBuf> {
-    let mut appdata = [0u16; MAX_PATH as usize];
-    let len = unsafe {
-        windows::Win32::System::Environment::GetEnvironmentVariableW(
-            windows::core::w!("APPDATA"),
-            Some(&mut appdata),
-        )
-    };
-    if len == 0 {
-        anyhow::bail!("APPDATA not set");
-    }
-
-    let base = OsString::from_wide(&appdata[..len as usize]);
+fn start_menu_shortcut_path(appdata: Option<OsString>) -> Result<PathBuf> {
+    let base = appdata
+        .filter(|path| !path.is_empty())
+        .context("APPDATA not set")?;
     Ok(PathBuf::from(base)
         .join(r"Microsoft\Windows\Start Menu\Programs")
         .join(format!("{}.lnk", crate::version::APP_NAME)))
@@ -240,6 +231,19 @@ mod tests {
                 .code(),
             CO_E_NOTINITIALIZED,
         );
+    }
+
+    #[test]
+    fn shortcut_path_preserves_long_appdata() {
+        let base = PathBuf::from(r"C:\").join(r"用户目录\".repeat(80));
+        let path = start_menu_shortcut_path(Some(base.clone().into_os_string())).unwrap();
+        assert_eq!(
+            path,
+            base.join(r"Microsoft\Windows\Start Menu\Programs")
+                .join(format!("{}.lnk", crate::version::APP_NAME))
+        );
+        assert!(start_menu_shortcut_path(None).is_err());
+        assert!(start_menu_shortcut_path(Some(OsString::new())).is_err());
     }
 
     #[test]

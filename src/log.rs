@@ -75,8 +75,8 @@ pub(crate) fn trim_to_max_bytes(content: &str, max_bytes: usize) -> &str {
     if content.len() <= max_bytes {
         return content;
     }
-    let mut start = content.len() - max_bytes;
-    if start > 0 && content.as_bytes()[start - 1] != b'\n' {
+    let mut start = content.ceil_char_boundary(content.len() - max_bytes);
+    if content.as_bytes()[start - 1] != b'\n' {
         // 起点落在行中：丢弃半行，从下一完整行开始。
         if let Some(rel) = content[start..].find('\n') {
             start += rel + 1;
@@ -288,6 +288,13 @@ mod tests {
         assert_eq!(trim_to_max_bytes(content, content.len()), content);
         assert_eq!(trim_to_max_bytes(content, 10), "bbbb\ncccc\n");
         assert_eq!(trim_to_max_bytes(content, 5), "cccc\n");
+    }
+
+    #[test]
+    fn trim_inside_utf8_keeps_the_next_complete_line() {
+        let content = "清理\n完成\n";
+        assert_eq!(trim_to_max_bytes(content, content.len() - 1), "完成\n");
+        assert_eq!(trim_to_max_bytes("清理", 5), "理");
     }
 
     #[test]

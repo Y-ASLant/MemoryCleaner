@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use rust_i18n::t;
@@ -25,7 +25,6 @@ thread_local! {
 }
 
 static CMD_TX: OnceLock<CommandTx> = OnceLock::new();
-static WAKE_EVENT: OnceLock<Arc<crate::win32::handle::OwnedWin32Handle>> = OnceLock::new();
 static SPIN_GENERATION: AtomicU32 = AtomicU32::new(0);
 static SPIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
@@ -59,7 +58,7 @@ pub enum TrayCommand {
     LowMemory,
     MenuAction(String),
     SetSpinFrame { quarters: u32, generation: u32 },
-    OptimizeFinished,
+    OptimizeFinished { auto_cleanup_at: Option<Instant> },
     Quit,
 }
 
@@ -80,17 +79,25 @@ impl CommandTx {
     }
 }
 
+pub struct CommandRx {
+    rx: Receiver<TrayCommand>,
+    wake: Arc<crate::win32::handle::OwnedWin32Handle>,
+}
+
 /// 创建命令通道与主循环唤醒事件（auto-reset）。
-pub fn command_channel() -> anyhow::Result<(CommandTx, Receiver<TrayCommand>)> {
+pub fn command_channel() -> anyhow::Result<(CommandTx, CommandRx)> {
     use windows::Win32::System::Threading::CreateEventW;
 
     let (tx, rx) = mpsc::channel();
     let handle = unsafe { CreateEventW(None, false, false, None) }?;
     let wake = Arc::new(unsafe { crate::win32::handle::OwnedWin32Handle::from_raw(handle) });
-    WAKE_EVENT
-        .set(Arc::clone(&wake))
-        .map_err(|_| anyhow::anyhow!("command wake event already initialized"))?;
-    Ok((CommandTx { tx, wake }, rx))
+    Ok((
+        CommandTx {
+            tx,
+            wake: Arc::clone(&wake),
+        },
+        CommandRx { rx, wake },
+    ))
 }
 
 struct TrayState {
@@ -554,8 +561,8 @@ pub fn request_quit() {
 
 /// 主线程：泵消息并处理命令（托盘 API 不可跨线程）。
 ///
-/// 空闲时阻塞等待；命令 `SetEvent` 或窗口/线程消息会唤醒。不再 16ms 空转。
-pub fn run_loop<F>(command_rx: Receiver<TrayCommand>, mut on_command: F)
+/// 正常时无限等待；仅在需要同步采样时为等待设置截止时间。
+pub fn run_loop<F>(commands: CommandRx, fallback_interval: Option<Duration>, mut on_command: F)
 where
     F: FnMut(TrayCommand),
 {
@@ -565,14 +572,14 @@ where
         PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     };
 
-    let wake = WAKE_EVENT
-        .get()
-        .expect("command_channel must run before run_loop");
+    let handles = [commands.wake.raw()];
+    let next_deadline = || fallback_interval.map(|period| Instant::now() + period);
+    let mut deadline = next_deadline();
 
     loop {
         // 菜单模态期间 metrics 会堆积；合并 RefreshTooltip，松手后只刷一次。
         let mut refresh = None;
-        while let Ok(command) = command_rx.try_recv() {
+        while let Ok(command) = commands.rx.try_recv() {
             match command {
                 TrayCommand::RefreshTooltip => {
                     refresh.get_or_insert(command);
@@ -584,6 +591,11 @@ where
                 }
                 other => on_command(other),
             }
+        }
+        // 其他消息不能推迟采样。菜单关闭后只补一次，不追赶错过的帧。
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            refresh.get_or_insert(TrayCommand::RefreshTooltip);
+            deadline = next_deadline();
         }
         if let Some(command) = refresh {
             on_command(command);
@@ -600,9 +612,13 @@ where
             }
         }
 
-        let handles = [wake.raw()];
+        let timeout = deadline.map_or(INFINITE, |at| {
+            at.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u32
+        });
         let _ = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
     }
 }
@@ -611,6 +627,64 @@ where
 mod tests {
     use super::*;
     use crate::locale::with_locale;
+
+    #[test]
+    fn occupied_hotkey_stays_unchecked_on_startup_and_on_menu_retry() {
+        use crate::{runtime::Runtime, settings::tests::with_temp_appdata, win32::hotkey};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+
+        with_temp_appdata(|_| {
+            let chord = ('A'..='Z')
+                .map(|key| format!("Ctrl+Shift+{key}"))
+                .find(|chord| {
+                    let binding = hotkey::HotkeyBinding::parse(chord).unwrap();
+                    unsafe {
+                        RegisterHotKey(None, 1, binding.modifiers, binding.virtual_key.0 as u32)
+                    }
+                    .is_ok()
+                })
+                .expect("reserve a chord on the test thread");
+            let settings = Settings {
+                cleanup_hotkey: chord,
+                auto_cleanup_enabled: false,
+                show_taskbar_window: false,
+                ..Default::default()
+            };
+            settings.try_save().unwrap();
+            let (tx, _rx) = command_channel().unwrap();
+            hotkey::bind_command_sender(tx.clone());
+            install(tx.clone(), &settings).unwrap();
+            let (runtime, _) = Runtime::start(settings, tx);
+            let checked = || {
+                TRAY.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .unwrap()
+                        .items
+                        .cleanup_hotkey
+                        .is_checked()
+                })
+            };
+            assert!(!checked());
+
+            let mut disk = Settings::load();
+            disk.cleanup_hotkey_enabled = false;
+            disk.try_save().unwrap();
+            let toggle = || {
+                Runtime::handle_command(&runtime, TrayCommand::MenuAction("cleanup_hotkey".into()))
+            };
+            toggle();
+            assert!(!checked());
+            assert!(!Settings::load().cleanup_hotkey_enabled);
+            unsafe { UnregisterHotKey(None, 1) }.unwrap();
+            toggle();
+            assert!(checked());
+            assert!(Settings::load().cleanup_hotkey_enabled);
+            toggle();
+            Runtime::handle_command(&runtime, TrayCommand::Quit);
+            TRAY.with(|cell| cell.take());
+        });
+    }
 
     #[test]
     fn traditional_chinese_menu_has_one_selected_language() {

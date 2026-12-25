@@ -55,6 +55,11 @@ pub struct MemoryNotificationMonitor {
 }
 
 impl MemoryNotificationMonitor {
+    #[cfg(test)]
+    pub(crate) fn worker_id(&self) -> thread::ThreadId {
+        self.worker.as_ref().unwrap().thread().id()
+    }
+
     pub fn start(command_tx: CommandTx) -> Result<Self> {
         let stop_event = Arc::new(unsafe {
             OwnedWin32Handle::from_raw(

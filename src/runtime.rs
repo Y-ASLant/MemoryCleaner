@@ -32,18 +32,16 @@ pub struct Runtime {
     cpu_network: CpuNetworkSnapshot,
     is_optimizing: bool,
     last_auto_cleanup: Option<Instant>,
+    above_threshold_ticks: u32,
     low_memory_monitor: Option<win32::memory_notification::MemoryNotificationMonitor>,
     stop_background: Arc<AtomicBool>,
 }
 
 impl Runtime {
-    pub fn start(settings: Settings, command_tx: CommandTx) -> Arc<Mutex<Self>> {
+    fn new(settings: Settings, command_tx: CommandTx) -> Self {
         let physical = MemorySection::unavailable(&t!("memory.physical"));
         let virtual_mem = MemorySection::unavailable(&t!("memory.virtual"));
-        crate::log::set_debug_enabled(settings.debug_logging);
-
-        let metrics_tx = command_tx.clone();
-        let runtime = Arc::new(Mutex::new(Self {
+        Self {
             settings,
             command_tx,
             metrics_sampler: None,
@@ -53,27 +51,41 @@ impl Runtime {
             cpu_network: CpuNetworkSnapshot::unavailable(),
             is_optimizing: false,
             last_auto_cleanup: None,
+            above_threshold_ticks: 0,
             low_memory_monitor: None,
             stop_background: Arc::new(AtomicBool::new(false)),
-        }));
-
-        {
-            let mut guard = lock(&runtime);
-            guard.refresh_stats();
-            guard.sync_hotkey();
-            guard.sync_low_memory_monitor();
-            guard.sync_tray();
         }
+    }
 
-        if !spawn_metrics_loop(metrics_tx) {
-            let mut guard = lock(&runtime);
-            guard.metrics_sampler = Some(SystemMetricsSampler::new());
-            guard.refresh_metrics();
-            guard.sync_tray_tooltip();
-            guard.sync_taskbar_window();
+    /// 仅指标线程启动失败时，主循环需要定时唤醒采样。
+    pub fn start(
+        settings: Settings,
+        command_tx: CommandTx,
+    ) -> (Arc<Mutex<Self>>, Option<Duration>) {
+        crate::log::set_debug_enabled(settings.debug_logging);
+        let mut app = Self::new(settings, command_tx);
+        let fallback = app.configure_metrics(spawn_metrics_loop(app.command_tx.clone()));
+        app.refresh_stats();
+        if app.settings.cleanup_hotkey_enabled && !app.sync_hotkey(true) {
+            // 注册失败只影响本次运行，保留用户下次启动重试的偏好。
+            app.settings.cleanup_hotkey_enabled = false;
         }
+        app.sync_low_memory_monitor();
+        app.sync_tray();
+
+        let runtime = Arc::new(Mutex::new(app));
         spawn_threshold_loop(Arc::clone(&runtime));
-        runtime
+        (runtime, fallback)
+    }
+
+    fn configure_metrics(&mut self, worker: std::io::Result<()>) -> Option<Duration> {
+        if let Err(error) = worker {
+            crate::log_msg(&format!("[metrics] worker start failed: {error}"));
+            self.metrics_sampler = Some(SystemMetricsSampler::new());
+            Some(METRICS_INTERVAL)
+        } else {
+            None
+        }
     }
 
     pub fn handle_command(runtime: &Arc<Mutex<Self>>, command: TrayCommand) {
@@ -86,8 +98,8 @@ impl Runtime {
                 quarters,
                 generation,
             } => tray::apply_spin_frame(quarters, generation),
-            TrayCommand::OptimizeFinished => {
-                lock(runtime).on_optimize_finished();
+            TrayCommand::OptimizeFinished { auto_cleanup_at } => {
+                lock(runtime).on_optimize_finished(auto_cleanup_at);
             }
             other => lock(runtime).dispatch(other),
         }
@@ -95,7 +107,7 @@ impl Runtime {
 
     fn dispatch(&mut self, command: TrayCommand) {
         match command {
-            TrayCommand::Optimize => self.run_optimize(),
+            TrayCommand::Optimize => self.run_optimize(None),
             TrayCommand::RefreshTooltip | TrayCommand::Metrics(_) => {
                 if let TrayCommand::Metrics(sample) = command {
                     self.cpu_network = sample;
@@ -105,18 +117,18 @@ impl Runtime {
                 self.sync_taskbar_window();
             }
             TrayCommand::LowMemory => {
-                self.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification);
+                self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
             }
             TrayCommand::MenuAction(action) => self.handle_menu_action(&action),
             TrayCommand::Quit
             | TrayCommand::SetSpinFrame { .. }
-            | TrayCommand::OptimizeFinished => {}
+            | TrayCommand::OptimizeFinished { .. } => {}
         }
     }
 
     fn handle_menu_action(&mut self, action: &str) {
         match action {
-            "optimize" => self.run_optimize(),
+            "optimize" => self.run_optimize(None),
             "quit" => {
                 self.shutdown();
                 tray::request_quit();
@@ -126,32 +138,31 @@ impl Runtime {
                 self.apply_run_at_startup(next);
             }
             "auto_cleanup" => {
-                self.settings.auto_cleanup_enabled = !self.settings.auto_cleanup_enabled;
-                self.persist_settings();
+                let next = !self.settings.auto_cleanup_enabled;
+                self.settings.update(|s| s.auto_cleanup_enabled = next);
+                self.above_threshold_ticks = 0;
                 self.sync_low_memory_monitor();
             }
             "notifications" => {
-                self.settings.show_optimization_notifications =
-                    !self.settings.show_optimization_notifications;
-                self.persist_settings();
+                let next = !self.settings.show_optimization_notifications;
+                self.settings
+                    .update(|s| s.show_optimization_notifications = next);
             }
             "debug_logging" => {
-                self.settings.debug_logging = !self.settings.debug_logging;
-                crate::log::set_debug_enabled(self.settings.debug_logging);
-                self.persist_settings();
+                let next = !self.settings.debug_logging;
+                crate::log::set_debug_enabled(next);
+                self.settings.update(|s| s.debug_logging = next);
             }
             "cleanup_hotkey" => {
-                self.settings.cleanup_hotkey_enabled = !self.settings.cleanup_hotkey_enabled;
-                self.persist_settings();
-                self.sync_hotkey();
+                let next = !self.settings.cleanup_hotkey_enabled;
+                if self.sync_hotkey(next) {
+                    self.settings.update(|s| s.cleanup_hotkey_enabled = next);
+                }
             }
             "taskbar_window" => {
-                self.settings.show_taskbar_window = !self.settings.show_taskbar_window;
-                self.persist_settings();
-                win32::taskbar_window::set_enabled(self.settings.show_taskbar_window);
-                if self.settings.show_taskbar_window {
-                    self.sync_taskbar_window();
-                }
+                let next = !self.settings.show_taskbar_window;
+                self.settings.update(|s| s.show_taskbar_window = next);
+                win32::taskbar_window::set_enabled(next);
             }
             "open_config" => open_config_dir(),
             "lang_auto" => self.set_language("auto"),
@@ -187,45 +198,52 @@ impl Runtime {
             }
             areas.insert(area);
         }
-        self.settings.memory_areas = areas.bits();
-        self.persist_settings();
+        self.settings.update(|s| s.memory_areas = areas.bits());
     }
 
     fn set_threshold(&mut self, threshold: u32) {
-        self.settings.auto_cleanup_threshold = threshold;
-        if threshold > 0 {
-            self.settings.auto_cleanup_enabled = true;
+        if self.settings.auto_cleanup_threshold != threshold {
+            self.above_threshold_ticks = 0;
         }
-        self.persist_settings();
+        self.settings.update(|s| {
+            s.auto_cleanup_threshold = threshold;
+            if threshold > 0 {
+                s.auto_cleanup_enabled = true;
+            }
+        });
         self.sync_low_memory_monitor();
     }
 
     fn set_language(&mut self, language: &str) {
-        self.settings.language = language.into();
+        self.settings
+            .update(|s| language.clone_into(&mut s.language));
         locale::apply(&self.settings);
         self.refresh_stats();
-        self.persist_settings();
     }
 
     fn apply_run_at_startup(&mut self, enabled: bool) {
         match win32::startup::set_enabled(enabled) {
-            Ok(()) => {
-                self.settings.run_at_startup = enabled;
-                self.persist_settings();
-            }
+            Ok(()) => self.settings.update(|s| s.run_at_startup = enabled),
             Err(error) => crate::log_msg(&format!("[startup] update failed: {error:#}")),
         }
     }
 
-    fn sync_hotkey(&self) {
-        if let Err(error) = win32::hotkey::sync(&self.settings) {
+    fn sync_hotkey(&self, enabled: bool) -> bool {
+        let chord = enabled.then_some(self.settings.cleanup_hotkey.as_str());
+        if let Err(error) = win32::hotkey::sync(chord) {
             crate::log_msg(&format!("[hotkey] sync failed: {error:#}"));
+            return false;
         }
+        true
     }
 
     fn sync_low_memory_monitor(&mut self) {
-        self.low_memory_monitor.take();
         if !self.settings.auto_cleanup_enabled {
+            self.low_memory_monitor.take();
+            return;
+        }
+        // 重建会丢失等待高内存通知的状态，导致同一次低内存压力重复清理。
+        if self.low_memory_monitor.is_some() {
             return;
         }
         match win32::memory_notification::MemoryNotificationMonitor::start(self.command_tx.clone())
@@ -237,15 +255,10 @@ impl Runtime {
         }
     }
 
-    fn persist_settings(&self) {
-        self.settings.save();
-    }
-
     fn shutdown(&mut self) {
         self.stop_background.store(true, Ordering::Relaxed);
         self.low_memory_monitor.take();
         win32::taskbar_window::shutdown();
-        self.persist_settings();
     }
 
     fn refresh_stats(&mut self) {
@@ -293,23 +306,17 @@ impl Runtime {
         self.sync_taskbar_window();
     }
 
-    fn run_auto_cleanup(&mut self, source: AutoCleanupSource) {
-        if !self.settings.auto_cleanup_enabled
-            || self.is_optimizing
-            || self.settings.memory_areas().is_empty()
-        {
-            return;
-        }
-        crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
-        self.last_auto_cleanup = Some(Instant::now());
-        self.run_optimize();
-    }
-
-    fn run_optimize(&mut self) {
+    fn run_optimize(&mut self, source: Option<AutoCleanupSource>) {
         if self.is_optimizing {
             return;
         }
         let areas = self.settings.memory_areas();
+        if let Some(source) = source {
+            if !self.settings.auto_cleanup_enabled || areas.is_empty() {
+                return;
+            }
+            crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
+        }
         let steps = match optimize::step_plan(areas) {
             Ok(steps) if !steps.is_empty() => steps,
             _ => {
@@ -351,6 +358,7 @@ impl Runtime {
                     }
                 }
 
+                let finished = cleanup_finished(source, completed.len());
                 let memory_after = MemoryStatus::query().ok();
                 let memory_sample_available = memory_before.is_some() && memory_after.is_some();
                 let (avail_before, memory_load_before) = memory_before
@@ -386,7 +394,7 @@ impl Runtime {
                 }
 
                 tray::stop_spin();
-                let _ = command_tx.send(TrayCommand::OptimizeFinished);
+                let _ = command_tx.send(finished);
             });
         if let Err(error) =
             check_worker_start(&mut self.is_optimizing, worker.map(drop), tray::stop_spin)
@@ -401,41 +409,47 @@ impl Runtime {
         }
     }
 
-    fn on_optimize_finished(&mut self) {
+    fn on_optimize_finished(&mut self, auto_cleanup_at: Option<Instant>) {
         self.is_optimizing = false;
+        if let Some(at) = auto_cleanup_at {
+            self.last_auto_cleanup = Some(at);
+            self.above_threshold_ticks = 0;
+        }
         self.refresh_stats();
         self.sync_tray_tooltip();
         self.sync_taskbar_window();
     }
 
     /// 返回下次轮询间隔：关闭阈值时拉长睡眠，减少空闲抢锁。
-    fn poll_threshold(&mut self, above_threshold_ticks: &mut u32) -> Duration {
-        const IDLE_POLL: Duration = Duration::from_secs(30);
-        if !self.settings.auto_cleanup_enabled || self.is_optimizing {
-            *above_threshold_ticks = 0;
-            return IDLE_POLL;
+    fn poll_threshold(&mut self) -> Duration {
+        if !self.settings.auto_cleanup_enabled || self.settings.auto_cleanup_threshold == 0 {
+            self.above_threshold_ticks = 0;
+            return Duration::from_secs(30);
         }
-        let threshold = self.settings.auto_cleanup_threshold;
-        if threshold == 0 {
-            *above_threshold_ticks = 0;
-            return IDLE_POLL;
+        if self.is_optimizing {
+            self.above_threshold_ticks = 0;
+            return AUTO_CLEANUP_POLL_INTERVAL;
         }
         let memory_load = MemoryStatus::query()
             .map(|status| status.memory_load)
             .unwrap_or(0);
-        if memory_load >= threshold {
-            *above_threshold_ticks = above_threshold_ticks.saturating_add(1);
-        } else {
-            *above_threshold_ticks = 0;
-        }
-        if threshold_trigger_due(
-            *above_threshold_ticks,
-            threshold_cooldown_elapsed(self.last_auto_cleanup.map(|t| t.elapsed())),
-        ) {
-            *above_threshold_ticks = 0;
-            self.run_auto_cleanup(AutoCleanupSource::Threshold);
+        if self.threshold_due(memory_load) {
+            self.above_threshold_ticks = 0;
+            self.run_optimize(Some(AutoCleanupSource::Threshold));
         }
         AUTO_CLEANUP_POLL_INTERVAL
+    }
+
+    fn threshold_due(&mut self, memory_load: u32) -> bool {
+        if memory_load < self.settings.auto_cleanup_threshold {
+            self.above_threshold_ticks = 0;
+            return false;
+        }
+        self.above_threshold_ticks = self.above_threshold_ticks.saturating_add(1);
+        threshold_trigger_due(
+            self.above_threshold_ticks,
+            threshold_cooldown_elapsed(self.last_auto_cleanup.map(|t| t.elapsed())),
+        )
     }
 }
 
@@ -490,6 +504,13 @@ fn open_config_dir() {
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
+fn cleanup_finished(source: Option<AutoCleanupSource>, completed: usize) -> TrayCommand {
+    // 部分成功也要冷却，避免在短时间内重做已经成功的清理步骤。
+    TrayCommand::OptimizeFinished {
+        auto_cleanup_at: (source.is_some() && completed > 0).then(Instant::now),
+    }
+}
+
 fn check_worker_start(
     busy: &mut bool,
     result: std::io::Result<()>,
@@ -507,8 +528,8 @@ fn show_notification(title: &str, body: &str) {
     }
 }
 
-fn spawn_metrics_loop(command_tx: CommandTx) -> bool {
-    if let Err(error) = thread::Builder::new()
+fn spawn_metrics_loop(command_tx: CommandTx) -> std::io::Result<()> {
+    thread::Builder::new()
         .name("metrics".into())
         .spawn(move || {
             // Only this thread samples counters. Hover and cleanup reuse the latest reading.
@@ -526,11 +547,7 @@ fn spawn_metrics_loop(command_tx: CommandTx) -> bool {
                 thread::sleep(METRICS_INTERVAL);
             }
         })
-    {
-        crate::log_msg(&format!("[metrics] worker start failed: {error}"));
-        return false;
-    }
-    true
+        .map(drop)
 }
 
 fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
@@ -538,10 +555,9 @@ fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
     let _ = thread::Builder::new()
         .name("threshold-cleanup".into())
         .spawn(move || {
-            let mut above_threshold_ticks = 0u32;
             while !stop.load(Ordering::Relaxed) {
                 let sleep_for = if let Ok(mut app) = runtime.lock() {
-                    app.poll_threshold(&mut above_threshold_ticks)
+                    app.poll_threshold()
                 } else {
                     AUTO_CLEANUP_POLL_INTERVAL
                 };
@@ -553,6 +569,107 @@ fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::settings::tests::with_temp_appdata;
+
+    #[test]
+    fn tray_edits_and_shutdown_preserve_external_settings() {
+        with_temp_appdata(|_| {
+            let (tx, _rx) = tray::command_channel().unwrap();
+            let mut app = Runtime::new(Settings::load(), tx);
+            let path = Settings::config_dir().join("settings.toml");
+            std::fs::write(
+                &path,
+                "cleanup_hotkey = 'Ctrl+Shift+X'\ntaskbar_font_point_size = 17\n",
+            )
+            .unwrap();
+            app.handle_menu_action("notifications");
+            let saved = Settings::load();
+            assert_eq!(saved.cleanup_hotkey, "Ctrl+Shift+X");
+            assert_eq!(saved.taskbar_font_point_size, 17);
+            assert!(!saved.show_optimization_notifications);
+
+            let edited = "# handmade\nlanguage = 'en'\n";
+            std::fs::write(&path, edited).unwrap();
+            app.shutdown();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+        });
+    }
+
+    #[test]
+    fn changing_threshold_requires_two_fresh_samples_without_rearming_low_memory() {
+        with_temp_appdata(|_| {
+            let (tx, _rx) = tray::command_channel().unwrap();
+            let mut app = Runtime::new(Settings::default(), tx);
+            app.set_threshold(70);
+            let monitor = app.low_memory_monitor.as_ref().unwrap().worker_id();
+            assert!(!app.threshold_due(75));
+            app.set_threshold(90);
+            assert!(!app.threshold_due(91));
+            assert!(app.threshold_due(90));
+            app.set_threshold(0);
+            assert_eq!(
+                app.low_memory_monitor.as_ref().unwrap().worker_id(),
+                monitor
+            );
+            app.handle_menu_action("auto_cleanup");
+            assert!(app.low_memory_monitor.is_none());
+            app.set_threshold(90);
+            assert!(app.low_memory_monitor.is_some());
+            assert!(!app.threshold_due(95));
+        });
+    }
+
+    #[test]
+    fn only_successful_automatic_steps_start_threshold_cooldown() {
+        for (source, completed, due) in [
+            (Some(AutoCleanupSource::Threshold), 0, true),
+            (Some(AutoCleanupSource::LowMemoryNotification), 0, true),
+            (None, 1, true),
+            (Some(AutoCleanupSource::Threshold), 1, false),
+            (Some(AutoCleanupSource::LowMemoryNotification), 1, false),
+        ] {
+            let (tx, _rx) = tray::command_channel().unwrap();
+            let settings = Settings {
+                auto_cleanup_threshold: 80,
+                ..Default::default()
+            };
+            let runtime = Arc::new(Mutex::new(Runtime::new(settings, tx)));
+            Runtime::handle_command(&runtime, cleanup_finished(source, completed));
+            let mut app = lock(&runtime);
+            assert!(!app.threshold_due(90));
+            assert_eq!(
+                app.threshold_due(90),
+                due,
+                "{source:?}, {completed} completed"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_metrics_worker_keeps_sampling_in_an_idle_message_loop() {
+        let (tx, rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(Settings::default(), tx.clone());
+        let interval = app.configure_metrics(Err(std::io::Error::other("no threads")));
+        app.refresh_stats();
+        let (samples, readings) = std::sync::mpsc::channel();
+        let pump = thread::spawn(move || {
+            tray::run_loop(rx, interval, |command| {
+                if let TrayCommand::RefreshTooltip = command {
+                    app.dispatch(command);
+                    samples.send((app.physical.total, app.cpu_network)).unwrap();
+                }
+            });
+        });
+        let first = readings.recv_timeout(Duration::from_secs(4));
+        let second = readings.recv_timeout(Duration::from_secs(4));
+        tx.send(TrayCommand::Quit).unwrap();
+        pump.join().unwrap();
+        for reading in [first, second] {
+            let (total, metrics) = reading.expect("periodic sample without user input");
+            assert!(total > 0 && metrics.download_bps.is_some());
+        }
+    }
 
     #[test]
     fn failed_worker_start_resets_busy_state_and_allows_retry() {

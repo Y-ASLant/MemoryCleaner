@@ -158,7 +158,7 @@ impl Settings {
                 }
                 Err(e) => {
                     crate::log_msg(&format!("Failed to parse {}: {e}", path.display()));
-                    (Self::default(), true)
+                    (Self::default(), false)
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), true),
@@ -377,14 +377,38 @@ impl Settings {
         }
     }
 
+    /// 托盘只提交本次选择。用确定的值赋值，不对可能已被手改的磁盘值取反。
+    pub(crate) fn update(&mut self, set: impl Fn(&mut Self)) {
+        set(self);
+        if let Err(error) = self.try_write(|mut disk| {
+            set(&mut disk);
+            disk.to_toml_documented()
+        }) {
+            crate::log_msg(&format!("[settings] save failed: {error}"));
+        }
+    }
+
     pub fn try_save(&self) -> std::io::Result<()> {
+        self.try_write(|_| self.to_toml_documented())
+    }
+
+    fn try_write(&self, merge: impl FnOnce(Self) -> String) -> std::io::Result<()> {
         static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SAVE_LOCK
             .lock()
             .map_err(|error| std::io::Error::other(error.to_string()))?;
         std::fs::create_dir_all(Self::config_dir())?;
-        let content = self.to_toml_documented();
         let final_path = Self::config_path();
+        // 读不到或解析失败时保留原文件，避免默认值覆盖仍可修复的配置。
+        let content = match std::fs::read_to_string(&final_path) {
+            Ok(raw) => {
+                let disk = toml::from_str(&raw)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                merge(disk)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.to_toml_documented(),
+            Err(e) => return Err(e),
+        };
         let tmp_path = final_path.with_extension("toml.tmp");
         std::fs::write(&tmp_path, content)?;
         if let Err(error) = Self::replace_config_file(&tmp_path, &final_path) {
@@ -416,7 +440,7 @@ impl Settings {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::optimize::MemoryAreas;
 
@@ -525,8 +549,27 @@ mod tests {
         });
     }
 
+    #[test]
+    fn malformed_settings_survive_load_and_subsequent_saves() {
+        with_temp_appdata(|_| {
+            let path = Settings::config_path();
+            std::fs::create_dir_all(Settings::config_dir()).unwrap();
+            for broken in ["language = \"en", "auto_cleanup_threshold = \"90\""] {
+                std::fs::write(&path, broken).unwrap();
+                let mut settings = Settings::load();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+                settings.update(|s| s.debug_logging = true);
+                assert_eq!(
+                    settings.try_save().unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+            }
+        });
+    }
+
     #[cfg(windows)]
-    fn with_temp_appdata(run: impl FnOnce(&std::path::Path)) {
+    pub(crate) fn with_temp_appdata(run: impl FnOnce(&std::path::Path)) {
         use std::sync::Mutex;
         static LOCK: Mutex<()> = Mutex::new(());
         let _guard = LOCK.lock().expect("appdata lock");
