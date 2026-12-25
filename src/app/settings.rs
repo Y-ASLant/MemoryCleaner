@@ -5,11 +5,13 @@ impl MemoryCleanerApp {
         locale::apply(&self.settings);
         self.refresh_memory();
         if !self.is_optimizing {
+            self.optimize_result_timer.take();
             self.optimize_status.clear();
             self.optimize_has_errors = false;
             self.optimize_step.clear();
         }
         if !self.is_refreshing_icon_cache {
+            self.icon_cache_result_timer.take();
             self.icon_cache_status.clear();
         }
         self.sync_tray();
@@ -215,6 +217,7 @@ impl MemoryCleanerApp {
         }
         self.settings.auto_cleanup_threshold = value;
         self.sync_threshold_cleanup_monitor(cx);
+        self.sync_tray();
         self.queue_settings_save(cx);
         cx.notify();
     }

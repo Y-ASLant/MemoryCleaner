@@ -68,8 +68,10 @@ impl MemoryNotificationMonitor {
         let worker = thread::Builder::new()
             .name("low-memory-monitor".into())
             .spawn(move || {
-                if let Err(error) = run(command_tx, worker_stop_event.raw(), low, high) {
+                if let Err(error) = run(&command_tx, worker_stop_event.raw(), low, high) {
                     crate::log_msg(&format!("[memory-notification] monitor stopped: {error:#}"));
+                    let _ = command_tx
+                        .try_send(TrayCommand::MemoryMonitorFailed(thread::current().id()));
                 }
             })
             .context("failed to spawn low-memory monitor")?;
@@ -78,6 +80,12 @@ impl MemoryNotificationMonitor {
             stop_event,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn owns_thread(&self, id: thread::ThreadId) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.thread().id() == id)
     }
 }
 
@@ -93,7 +101,7 @@ impl Drop for MemoryNotificationMonitor {
 }
 
 fn run(
-    command_tx: Sender<TrayCommand>,
+    command_tx: &Sender<TrayCommand>,
     stop_event: HANDLE,
     low: MemoryNotification,
     high: MemoryNotification,
@@ -102,7 +110,10 @@ fn run(
         if wait_or_stop(&low, stop_event)? == WaitOutcome::Stop {
             return Ok(());
         }
-        if command_tx.try_send(TrayCommand::LowMemory).is_err() {
+        if command_tx
+            .try_send(TrayCommand::LowMemory(thread::current().id()))
+            .is_err()
+        {
             return Ok(());
         }
 

@@ -69,6 +69,18 @@ tray.optimize:
   zh-CN: "一键清理"
   zh-TW: "立即清理"
   en: "Clean Up"
+tray.auto_cleanup_no_areas:
+  zh-CN: "自动清理（已暂停：未选区域）"
+  zh-TW: "自動清理（已暫停：未選項目）"
+  en: "Automatic Cleanup (paused: no areas)"
+tray.auto_cleanup_failed:
+  zh-CN: "自动清理（监听失败，请在设置中重试）"
+  zh-TW: "自動清理（監聽失敗，請至設定重試）"
+  en: "Automatic Cleanup (monitor failed; retry in settings)"
+tray.auto_cleanup_threshold_only:
+  zh-CN: "自动清理（监听失败，仅阈值生效）"
+  zh-TW: "自動清理（監聽失敗，僅門檻生效）"
+  en: "Automatic Cleanup (monitor failed; threshold only)"
 tray.quit:
   zh-CN: "退出程序"
   zh-TW: "結束程式"
@@ -167,6 +179,22 @@ settings.auto_cleanup_status_disabled:
   zh-CN: "当前：已关闭。开启后将在 Windows 内存不足或超过阈值时清理"
   zh-TW: "已關閉。啟用後，記憶體不足或使用率達到門檻時會自動清理。"
   en: "Currently off. Enable to clean on low memory or above the threshold"
+settings.retry:
+  zh-CN: "重试"
+  zh-TW: "重試"
+  en: "Retry"
+settings.auto_cleanup_status_no_areas:
+  zh-CN: "已暂停：请在主窗口至少选择一个清理区域"
+  zh-TW: "已暫停：請在主視窗至少選擇一個清理項目"
+  en: "Paused: select a cleanup area in the main window"
+settings.auto_cleanup_status_failed:
+  zh-CN: "已暂停：低内存监听失败"
+  zh-TW: "已暫停：記憶體不足監聽失敗"
+  en: "Paused: low-memory monitor failed"
+settings.auto_cleanup_status_threshold_only:
+  zh-CN: "低内存监听失败，仅 %{threshold} 阈值生效"
+  zh-TW: "記憶體不足監聽失敗，僅 %{threshold} 門檻生效"
+  en: "Monitor failed; only the %{threshold} threshold is active"
 settings.auto_cleanup_status_low_memory:
   zh-CN: "当前：仅在 Windows 报告物理内存不足时清理"
   zh-TW: "僅在 Windows 偵測到實體記憶體不足時自動清理。"
@@ -183,6 +211,10 @@ settings.auto_cleanup_threshold_desc:
   zh-CN: "使用率持续高于该阈值时自动清理"
   zh-TW: "使用率持續達到設定值時，自動清理記憶體。"
   en: "Clean when usage stays above the threshold"
+settings.auto_cleanup_backoff:
+  zh-CN: "清理效果有限，阈值冷却延长至 %{minutes} 分钟"
+  zh-TW: "清理效果有限，門檻冷卻延長至 %{minutes} 分鐘"
+  en: "Low impact: %{minutes} min threshold cooldown"
 settings.auto_cleanup_option_off:
   zh-CN: "关闭"
   zh-TW: "關閉"

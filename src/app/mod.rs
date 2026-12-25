@@ -11,7 +11,7 @@ use smol::channel::{Receiver, Sender};
 
 use crate::anim::{AnimatedValue, SampledAnimatedValue, TimedAnimatedValue, ease_out_cubic};
 use crate::auto_cleanup::{
-    AutoCleanupSource, threshold_cooldown_elapsed, threshold_poll_delay, threshold_trigger_due,
+    AutoCleanupSource, AutoCleanupStatus, ThresholdSchedule, threshold_trigger_due,
 };
 use crate::locale;
 use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
@@ -91,10 +91,11 @@ pub struct MemoryCleanerApp {
     pub optimize_status: String,
     pub optimize_has_errors: bool,
     pub icon_cache_status: String,
+    optimize_result_timer: Option<Task<()>>,
+    icon_cache_result_timer: Option<Task<()>>,
     pub settings_expanded: bool,
     window_shown: bool,
-    /// 上次自动清理时间；作为阈值冷却的基准。
-    last_auto_cleanup: Option<Instant>,
+    pub(crate) threshold_schedule: ThresholdSchedule,
     threshold_cleanup_task: Option<Task<()>>,
     tray: Option<Tray>,
     command_tx: Sender<TrayCommand>,
@@ -162,9 +163,11 @@ impl MemoryCleanerApp {
             optimize_status: String::new(),
             optimize_has_errors: false,
             icon_cache_status: String::new(),
+            optimize_result_timer: None,
+            icon_cache_result_timer: None,
             settings_expanded: false,
             window_shown: !launch_hidden,
-            last_auto_cleanup: None,
+            threshold_schedule: ThresholdSchedule::default(),
             threshold_cleanup_task: None,
             tray,
             command_tx,

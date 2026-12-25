@@ -195,6 +195,7 @@ impl MemoryCleanerApp {
 
     pub(crate) fn sync_tray(&mut self) {
         let window_visible = self.window_visible();
+        let auto_cleanup = self.auto_cleanup_status();
         if let Some(tray) = &mut self.tray {
             tray.sync_display(
                 &self.physical,
@@ -202,7 +203,7 @@ impl MemoryCleanerApp {
                 self.system_working_set.as_ref(),
                 window_visible,
                 self.settings.run_at_startup,
-                self.settings.auto_cleanup_enabled,
+                auto_cleanup,
             );
         }
     }

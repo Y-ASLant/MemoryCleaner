@@ -7,6 +7,16 @@ async fn show_toast(title: String, body: String) {
 }
 
 impl MemoryCleanerApp {
+    fn result_timer(cx: &Context<Self>, clear: fn(&mut Self)) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            Timer::after(OPTIMIZE_RESULT_DISPLAY).await;
+            let _ = this.update(cx, |app, cx| {
+                clear(app);
+                cx.notify();
+            });
+        })
+    }
+
     pub fn handle_tray_action(&mut self, action: &str, cx: &mut Context<Self>) {
         match action {
             "optimize" => self.run_optimize(cx),
@@ -164,6 +174,31 @@ impl MemoryCleanerApp {
         complete_volume_flush(report)
     }
 
+    pub(crate) fn auto_cleanup_status(&self) -> AutoCleanupStatus {
+        AutoCleanupStatus::from_settings(&self.settings, self.low_memory_monitor.is_some())
+    }
+
+    pub(crate) fn retry_low_memory_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.auto_cleanup_status().can_retry() {
+            self.sync_low_memory_monitor();
+            self.sync_tray();
+            cx.notify();
+        }
+    }
+
+    // 切换开关或重试后，队列中可能还留有旧线程发出的消息。
+    pub(crate) fn is_current_monitor(&self, id: std::thread::ThreadId) -> bool {
+        self.low_memory_monitor
+            .as_ref()
+            .is_some_and(|monitor| monitor.owns_thread(id))
+    }
+
+    pub(crate) fn memory_monitor_failed(&mut self, cx: &mut Context<Self>) {
+        self.low_memory_monitor.take();
+        self.sync_tray();
+        cx.notify();
+    }
+
     fn auto_cleanup_active(&self) -> bool {
         self.settings.auto_cleanup_enabled && !self.settings.memory_areas().is_empty()
     }
@@ -177,11 +212,6 @@ impl MemoryCleanerApp {
             self.sync_tray();
         }
         crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
-        self.last_auto_cleanup = Some(Instant::now());
-        if source == AutoCleanupSource::LowMemoryNotification {
-            // 系统通知独立于阈值计时器，丢弃旧的压力计数并按新冷却期调度。
-            self.sync_threshold_cleanup_monitor(cx);
-        }
         self.run_optimize_from(source.into(), cx);
     }
 
@@ -202,7 +232,7 @@ impl MemoryCleanerApp {
 
         if threshold_trigger_due(
             *above_threshold_ticks,
-            threshold_cooldown_elapsed(self.last_auto_cleanup.map(|cleanup| cleanup.elapsed())),
+            self.threshold_schedule.remaining(Instant::now()).is_zero(),
         ) {
             *above_threshold_ticks = 0;
             Some(AutoCleanupSource::Threshold)
@@ -214,6 +244,7 @@ impl MemoryCleanerApp {
     pub(super) fn sync_auto_cleanup_monitors(&mut self, cx: &mut Context<Self>) {
         self.sync_low_memory_monitor();
         self.sync_threshold_cleanup_monitor(cx);
+        self.sync_tray();
     }
 
     fn sync_low_memory_monitor(&mut self) {
@@ -237,7 +268,7 @@ impl MemoryCleanerApp {
             return;
         }
 
-        let mut delay = threshold_poll_delay(self.last_auto_cleanup.map(|time| time.elapsed()));
+        let mut delay = self.threshold_schedule.poll_delay(Instant::now());
         self.threshold_cleanup_task = Some(cx.spawn(async move |this, cx| {
             let mut above_threshold_ticks = 0;
             loop {
@@ -246,7 +277,7 @@ impl MemoryCleanerApp {
                     if let Some(source) = app.poll_auto_cleanup(&mut above_threshold_ticks) {
                         app.run_auto_cleanup(source, cx);
                     }
-                    threshold_poll_delay(app.last_auto_cleanup.map(|time| time.elapsed()))
+                    app.threshold_schedule.poll_delay(Instant::now())
                 }) else {
                     break;
                 };
@@ -268,6 +299,8 @@ impl MemoryCleanerApp {
             return;
         }
 
+        self.optimize_result_timer.take();
+        self.optimize_has_errors = false;
         let areas = self.settings.memory_areas();
         let steps = match optimize::step_plan(areas, &self.settings.excluded_processes) {
             Ok(s) if !s.is_empty() => s,
@@ -286,7 +319,6 @@ impl MemoryCleanerApp {
         self.optimize_step = t!("button.cleanup_preparing").to_string();
         self.set_optimize_percent(0.0);
         self.optimize_status.clear();
-        self.optimize_has_errors = false;
         if let Some(tray) = &mut self.tray {
             tray.start_spin(cx);
         }
@@ -370,6 +402,10 @@ impl MemoryCleanerApp {
                     app.optimize_has_errors = !errors.is_empty();
                     app.optimize_status =
                         build_cleanup_result_message(&completed_refs, &errors_refs, "");
+                    app.optimize_result_timer = Some(Self::result_timer(cx, |app| {
+                        app.optimize_status.clear();
+                        app.optimize_has_errors = false;
+                    }));
                     let notification_status =
                         build_cleanup_result_message(&completed_refs, &errors_refs, &effect_detail);
                     let mut history_entry = crate::settings::CleanupHistoryEntry::new(
@@ -385,6 +421,9 @@ impl MemoryCleanerApp {
                     );
                     history_entry.failure_details = failure_details;
                     history_entry.memory_sample_available = memory_sample_available;
+                    if app.threshold_schedule.record(started_at, &history_entry) {
+                        app.sync_threshold_cleanup_monitor(cx);
+                    }
                     app.settings.record_cleanup(history_entry);
                     app.queue_settings_save(cx);
                     crate::log::write(&format!("[optimize] result: {notification_status}"));
@@ -406,14 +445,6 @@ impl MemoryCleanerApp {
             if let Some((title, body)) = notification {
                 show_toast(title, body).await;
             }
-
-            Timer::after(OPTIMIZE_RESULT_DISPLAY).await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.optimize_status.clear();
-                app.optimize_has_errors = false;
-                cx.notify();
-            });
         })
         .detach();
     }
@@ -452,6 +483,7 @@ impl MemoryCleanerApp {
             return;
         }
 
+        self.icon_cache_result_timer.take();
         self.is_refreshing_icon_cache = true;
         self.icon_cache_status = t!("icon_cache.refreshing").to_string();
         cx.notify();
@@ -467,13 +499,9 @@ impl MemoryCleanerApp {
             let _ = this.update(cx, |app, cx| {
                 app.is_refreshing_icon_cache = false;
                 app.icon_cache_status = message;
-                cx.notify();
-            });
-
-            Timer::after(OPTIMIZE_RESULT_DISPLAY).await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.icon_cache_status.clear();
+                app.icon_cache_result_timer = Some(Self::result_timer(cx, |app| {
+                    app.icon_cache_status.clear();
+                }));
                 cx.notify();
             });
         })

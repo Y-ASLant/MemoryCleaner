@@ -1,4 +1,5 @@
 use super::*;
+use crate::auto_cleanup::AutoCleanupStatus;
 use crate::ui::layout::{CONTROL_HEIGHT, SELECTOR_WIDTH};
 
 fn language_options() -> [(&'static str, String); 4] {
@@ -162,26 +163,78 @@ fn format_threshold_value(value: u32) -> String {
     }
 }
 
-pub(crate) fn auto_cleanup_description(enabled: bool, threshold: u32) -> String {
-    if !enabled {
-        return t!("settings.auto_cleanup_status_disabled").to_string();
-    }
-
-    if threshold == 0 {
-        t!("settings.auto_cleanup_status_low_memory").to_string()
-    } else {
-        t!(
+fn auto_cleanup_description(status: AutoCleanupStatus, threshold: u32) -> String {
+    match status {
+        AutoCleanupStatus::Disabled => t!("settings.auto_cleanup_status_disabled"),
+        AutoCleanupStatus::NoAreas => t!("settings.auto_cleanup_status_no_areas"),
+        AutoCleanupStatus::MonitorFailed => t!("settings.auto_cleanup_status_failed"),
+        AutoCleanupStatus::ThresholdOnly => t!(
+            "settings.auto_cleanup_status_threshold_only",
+            threshold = format_threshold_value(threshold)
+        ),
+        AutoCleanupStatus::Monitoring if threshold == 0 => {
+            t!("settings.auto_cleanup_status_low_memory")
+        }
+        AutoCleanupStatus::Monitoring => t!(
             "settings.auto_cleanup_status_threshold",
             threshold = format_threshold_value(threshold)
-        )
-        .to_string()
+        ),
     }
+    .into_owned()
+}
+
+fn render_auto_cleanup_row(
+    weak: &WeakEntity<MemoryCleanerApp>,
+    status: AutoCleanupStatus,
+    threshold: u32,
+    cx: &App,
+) -> impl IntoElement {
+    let toggle = weak.clone();
+    let controls = h_flex()
+        .items_center()
+        .gap_2()
+        .when(status.can_retry(), |row| {
+            let retry = weak.clone();
+            row.child(
+                Button::new("retry-low-memory-monitor")
+                    .small()
+                    .label(t!("settings.retry").to_string())
+                    .on_click(move |_, _, cx| {
+                        let _ = retry.update(cx, |app, cx| app.retry_low_memory_monitor(cx));
+                    }),
+            )
+        })
+        .child(
+            Switch::new("dialog-switch-auto-cleanup")
+                .checked(status != AutoCleanupStatus::Disabled)
+                .on_click(move |checked, _, cx| {
+                    let _ = toggle.update(cx, |app, cx| app.set_auto_cleanup_enabled(*checked, cx));
+                }),
+        );
+    let muted = cx.theme().muted_foreground;
+    settings_row(
+        IconName::Play,
+        t!("settings.auto_cleanup").to_string(),
+        auto_cleanup_description(status, threshold),
+        controls,
+        SettingsRowStyle {
+            muted,
+            description_color: if status.can_retry() {
+                cx.theme().danger
+            } else {
+                muted
+            },
+            foreground: cx.theme().foreground,
+            dim: false,
+        },
+    )
 }
 
 fn render_auto_cleanup_threshold_row(
     weak: &WeakEntity<MemoryCleanerApp>,
     current: u32,
     dim: bool,
+    cooldown: std::time::Duration,
     muted: Hsla,
     foreground: Hsla,
 ) -> impl IntoElement {
@@ -190,7 +243,15 @@ fn render_auto_cleanup_threshold_row(
     settings_row(
         IconName::ChartPie,
         t!("settings.auto_cleanup_threshold").to_string(),
-        t!("settings.auto_cleanup_threshold_desc").to_string(),
+        if !dim && current > 0 && cooldown > crate::auto_cleanup::AUTO_CLEANUP_THRESHOLD_COOLDOWN {
+            t!(
+                "settings.auto_cleanup_backoff",
+                minutes = cooldown.as_secs() / 60
+            )
+            .to_string()
+        } else {
+            t!("settings.auto_cleanup_threshold_desc").to_string()
+        },
         Button::new("dialog-select-auto-cleanup-threshold")
             .ghost()
             .small()
@@ -345,6 +406,7 @@ pub fn render_window_behavior_dialog(
     let startup_pending = state.startup_setting_pending;
     let startup_failed = state.startup_setting_failed;
     let save_failed = state.settings_save_failed;
+    let auto_cleanup = state.auto_cleanup_status();
 
     v_flex()
         .w_full()
@@ -358,33 +420,20 @@ pub fn render_window_behavior_dialog(
         })
         .child(render_language_selector(&weak, muted, foreground, cx))
         .child(render_cleanup_hotkey_row(&weak, muted, foreground, cx))
-        .child(switch_row_app(
-            SwitchRowConfig {
-                id: "dialog-switch-auto-cleanup",
-                icon: IconName::Play,
-                title: t!("settings.auto_cleanup").to_string(),
-                description: auto_cleanup_description(
-                    settings.auto_cleanup_enabled,
-                    settings.auto_cleanup_threshold,
-                ),
-                checked: settings.auto_cleanup_enabled,
-                disabled: false,
-            },
-            muted,
-            foreground,
-            {
-                let weak = weak.clone();
-                move |checked, _window, cx| {
-                    let _ = weak.update(cx, |app, cx| {
-                        app.set_auto_cleanup_enabled(*checked, cx);
-                    });
-                }
-            },
+        .child(render_auto_cleanup_row(
+            &weak,
+            auto_cleanup,
+            settings.auto_cleanup_threshold,
+            cx,
         ))
         .child(render_auto_cleanup_threshold_row(
             &weak,
             settings.auto_cleanup_threshold,
-            !settings.auto_cleanup_enabled,
+            matches!(
+                auto_cleanup,
+                AutoCleanupStatus::Disabled | AutoCleanupStatus::NoAreas
+            ),
+            state.threshold_schedule.cooldown(),
             muted,
             foreground,
         ))

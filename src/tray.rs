@@ -7,7 +7,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app::MemoryCleanerApp;
-use crate::auto_cleanup::AutoCleanupSource;
+use crate::auto_cleanup::{AutoCleanupSource, AutoCleanupStatus};
 use crate::memory::{MemorySection, SystemWorkingSet};
 
 /// 优化进行中每次旋转 90° 的间隔。
@@ -21,7 +21,7 @@ struct TrayMenuState {
     locale: String,
     window_visible: bool,
     run_at_startup: bool,
-    auto_cleanup_enabled: bool,
+    auto_cleanup: AutoCleanupStatus,
 }
 
 impl TrayMenuState {
@@ -29,13 +29,13 @@ impl TrayMenuState {
         locale: &str,
         window_visible: bool,
         run_at_startup: bool,
-        auto_cleanup_enabled: bool,
+        auto_cleanup: AutoCleanupStatus,
     ) -> Self {
         Self {
             locale: locale.to_string(),
             window_visible,
             run_at_startup,
-            auto_cleanup_enabled,
+            auto_cleanup,
         }
     }
 
@@ -45,12 +45,12 @@ impl TrayMenuState {
         locale: &str,
         window_visible: bool,
         run_at_startup: bool,
-        auto_cleanup_enabled: bool,
+        auto_cleanup: AutoCleanupStatus,
     ) -> bool {
         if self.locale == locale
             && self.window_visible == window_visible
             && self.run_at_startup == run_at_startup
-            && self.auto_cleanup_enabled == auto_cleanup_enabled
+            && self.auto_cleanup == auto_cleanup
         {
             return false;
         }
@@ -58,7 +58,7 @@ impl TrayMenuState {
         self.locale.push_str(locale);
         self.window_visible = window_visible;
         self.run_at_startup = run_at_startup;
-        self.auto_cleanup_enabled = auto_cleanup_enabled;
+        self.auto_cleanup = auto_cleanup;
         true
     }
 }
@@ -83,7 +83,8 @@ pub enum TrayCommand {
     /// 全局热键（`RegisterHotKey`）触发的内存清理。
     Optimize,
     /// Windows 报告物理内存不足。
-    LowMemory,
+    LowMemory(std::thread::ThreadId),
+    MemoryMonitorFailed(std::thread::ThreadId),
     MenuAction(String),
 }
 
@@ -142,7 +143,11 @@ impl Tray {
                 rust_i18n::locale().as_ref(),
                 true,
                 run_at_startup,
-                auto_cleanup_enabled,
+                if auto_cleanup_enabled {
+                    AutoCleanupStatus::Monitoring
+                } else {
+                    AutoCleanupStatus::Disabled
+                },
             ),
             tooltip: None,
             spin: None,
@@ -173,7 +178,7 @@ impl Tray {
         system_working_set: Option<&SystemWorkingSet>,
         window_visible: bool,
         run_at_startup: bool,
-        auto_cleanup_enabled: bool,
+        auto_cleanup: AutoCleanupStatus,
     ) {
         let tooltip = format_memory_tooltip(physical, virtual_mem, system_working_set);
         if self.tooltip.as_ref() != Some(&tooltip) && self.icon.set_tooltip(Some(&tooltip)).is_ok()
@@ -185,7 +190,7 @@ impl Tray {
             rust_i18n::locale().as_ref(),
             window_visible,
             run_at_startup,
-            auto_cleanup_enabled,
+            auto_cleanup,
         ) {
             return;
         }
@@ -193,8 +198,16 @@ impl Tray {
         self.quit.set_text(t!("tray.quit"));
         self.run_at_startup.set_text(t!("settings.run_at_startup"));
         self.run_at_startup.set_checked(run_at_startup);
-        self.auto_cleanup.set_text(t!("settings.auto_cleanup"));
-        self.auto_cleanup.set_checked(auto_cleanup_enabled);
+        self.auto_cleanup.set_text(match auto_cleanup {
+            AutoCleanupStatus::Disabled | AutoCleanupStatus::Monitoring => {
+                t!("settings.auto_cleanup")
+            }
+            AutoCleanupStatus::NoAreas => t!("tray.auto_cleanup_no_areas"),
+            AutoCleanupStatus::MonitorFailed => t!("tray.auto_cleanup_failed"),
+            AutoCleanupStatus::ThresholdOnly => t!("tray.auto_cleanup_threshold_only"),
+        });
+        self.auto_cleanup
+            .set_checked(auto_cleanup != AutoCleanupStatus::Disabled);
         self.toggle_window.set_text(if window_visible {
             t!("tray.hide_window")
         } else {
@@ -266,8 +279,15 @@ pub fn dispatch_command(
             app.sync_tray();
         }
         TrayCommand::Optimize => app.run_optimize(cx),
-        TrayCommand::LowMemory => {
-            app.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx)
+        TrayCommand::LowMemory(id) => {
+            if app.is_current_monitor(id) {
+                app.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx);
+            }
+        }
+        TrayCommand::MemoryMonitorFailed(id) => {
+            if app.is_current_monitor(id) {
+                app.memory_monitor_failed(cx);
+            }
         }
         TrayCommand::MenuAction(action) => app.handle_tray_action(&action, cx),
     }
@@ -340,13 +360,17 @@ mod tests {
 
     #[test]
     fn tray_menu_state_changes_for_locale_visibility_or_checks() {
-        let mut state = TrayMenuState::new("en", true, false, false);
-        assert!(!state.changed("en", true, false, false));
-        assert!(state.changed("en", false, false, false));
-        assert!(state.changed("en", false, true, false));
-        assert!(state.changed("en", false, true, true));
-        assert!(state.changed("zh-CN", false, true, true));
-        assert!(!state.changed("zh-CN", false, true, true));
+        use AutoCleanupStatus::*;
+        let mut state = TrayMenuState::new("en", true, false, Disabled);
+        assert!(!state.changed("en", true, false, Disabled));
+        assert!(state.changed("en", false, false, Disabled));
+        assert!(state.changed("en", false, true, Disabled));
+        assert!(state.changed("en", false, true, Monitoring));
+        assert!(state.changed("en", false, true, NoAreas));
+        assert!(state.changed("en", false, true, MonitorFailed));
+        assert!(state.changed("en", false, true, ThresholdOnly));
+        assert!(state.changed("zh-CN", false, true, ThresholdOnly));
+        assert!(!state.changed("zh-CN", false, true, ThresholdOnly));
     }
 
     #[test]
