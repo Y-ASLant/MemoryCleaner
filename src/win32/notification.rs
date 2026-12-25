@@ -210,27 +210,24 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
-        APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, COINIT_MULTITHREADED, CoGetApartmentType,
-        CoInitializeEx, CoUninitialize,
+        APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, APTTYPEQUALIFIER_IMPLICIT_MTA,
+        APTTYPEQUALIFIER_NONE, COINIT_MULTITHREADED, CoGetApartmentType, CoInitializeEx,
+        CoUninitialize,
     };
 
-    // 别处显式 MTA 可能使新线程报告隐式 MTA。
-    static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn apartment_type() -> windows::core::Result<APTTYPE> {
+    fn apartment_type() -> windows::core::Result<(APTTYPE, APTTYPEQUALIFIER)> {
         let mut apartment = APTTYPE::default();
         let mut qualifier = APTTYPEQUALIFIER::default();
         unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) }?;
-        Ok(apartment)
+        Ok((apartment, qualifier))
     }
 
-    fn assert_com_uninitialized() {
-        assert_eq!(
-            apartment_type()
-                .expect_err("thread must not own a COM apartment")
-                .code(),
-            CO_E_NOTINITIALIZED,
-        );
+    fn assert_no_explicit_apartment() {
+        // 其他线程持有 MTA 时，未初始化 COM 的线程也会报告隐式 MTA。
+        match apartment_type() {
+            Err(error) => assert_eq!(error.code(), CO_E_NOTINITIALIZED),
+            Ok(actual) => assert_eq!(actual, (APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA)),
+        }
     }
 
     #[test]
@@ -248,13 +245,12 @@ mod tests {
 
     #[test]
     fn failed_toasts_release_thread_apartment() {
-        let _serial = COM_TEST_LOCK.lock().expect("COM test lock");
         std::thread::spawn(|| {
-            assert_com_uninitialized();
+            assert_no_explicit_apartment();
             for _ in 0..3 {
                 // U+0001 非法 XML，Show 无法提交可见 toast。
                 show("invalid\u{1}", "body").expect_err("invalid toast XML must fail");
-                assert_com_uninitialized();
+                assert_no_explicit_apartment();
             }
         })
         .join()
@@ -262,10 +258,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_toast_restores_implicit_mta_while_another_thread_owns_it() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .expect("initialize MTA on the other thread");
+        let result = std::thread::spawn(|| {
+            let implicit = (APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA);
+            assert_eq!(apartment_type().expect("inherited MTA"), implicit);
+            assert_no_explicit_apartment();
+            show("invalid\u{1}", "body").expect_err("invalid toast XML must fail");
+            assert_eq!(apartment_type().expect("restored MTA"), implicit);
+        })
+        .join();
+        unsafe { CoUninitialize() };
+        result.expect("implicit MTA regression thread");
+    }
+
+    #[test]
     fn failed_toasts_preserve_existing_sta_apartment() {
-        let _serial = COM_TEST_LOCK.lock().expect("COM test lock");
         std::thread::spawn(|| {
-            assert_com_uninitialized();
+            assert_no_explicit_apartment();
             let caller = ComApartment::initialize().expect("caller STA");
             let original = apartment_type().expect("caller apartment");
             for _ in 0..3 {
@@ -273,7 +285,7 @@ mod tests {
                 assert_eq!(apartment_type().expect("caller STA preserved"), original);
             }
             drop(caller);
-            assert_com_uninitialized();
+            assert_no_explicit_apartment();
         })
         .join()
         .expect("COM regression thread");
@@ -281,9 +293,8 @@ mod tests {
 
     #[test]
     fn incompatible_toasts_preserve_existing_mta_apartment() {
-        let _serial = COM_TEST_LOCK.lock().expect("COM test lock");
         std::thread::spawn(|| {
-            assert_com_uninitialized();
+            assert_no_explicit_apartment();
             unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
                 .ok()
                 .expect("caller MTA");
@@ -296,10 +307,13 @@ mod tests {
                         .code(),
                     RPC_E_CHANGED_MODE,
                 );
-                assert_eq!(apartment_type().expect("caller MTA preserved"), APTTYPE_MTA);
+                assert_eq!(
+                    apartment_type().expect("caller MTA preserved"),
+                    (APTTYPE_MTA, APTTYPEQUALIFIER_NONE)
+                );
             }
             unsafe { CoUninitialize() };
-            assert_com_uninitialized();
+            assert_no_explicit_apartment();
         })
         .join()
         .expect("COM regression thread");
