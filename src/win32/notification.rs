@@ -189,18 +189,9 @@ fn read_shortcut_target(shortcut_path: &Path) -> Result<PathBuf> {
 }
 
 fn start_menu_shortcut_path() -> Result<PathBuf> {
-    let mut appdata = [0u16; MAX_PATH as usize];
-    let len = unsafe {
-        windows::Win32::System::Environment::GetEnvironmentVariableW(
-            windows::core::w!("APPDATA"),
-            Some(&mut appdata),
-        )
-    };
-    if len == 0 {
-        anyhow::bail!("APPDATA not set");
-    }
-
-    let base = OsString::from_wide(&appdata[..len as usize]);
+    let base = std::env::var_os("APPDATA")
+        .filter(|path| !path.is_empty())
+        .context("APPDATA not set")?;
     Ok(PathBuf::from(base)
         .join(r"Microsoft\Windows\Start Menu\Programs")
         .join("Memory Cleaner.lnk"))

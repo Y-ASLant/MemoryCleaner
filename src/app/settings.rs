@@ -23,6 +23,7 @@ impl MemoryCleanerApp {
         }
 
         let mut areas = self.settings.memory_areas();
+        let was_empty = areas.is_empty();
         if enabled {
             // 待机列表变体互斥。
             match area {
@@ -39,6 +40,9 @@ impl MemoryCleanerApp {
             areas.remove(area);
         }
         self.settings.memory_areas = areas.bits();
+        if was_empty != areas.is_empty() {
+            self.sync_auto_cleanup_monitors(cx);
+        }
         self.queue_settings_save(cx);
         cx.notify();
     }

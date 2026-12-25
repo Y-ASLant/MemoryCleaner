@@ -35,28 +35,15 @@ impl MemoryCleanerApp {
     pub fn start_background_tasks(
         &mut self,
         cx: &mut Context<Self>,
-        mut tray_rx: std::sync::mpsc::Receiver<TrayCommand>,
+        tray_rx: Receiver<TrayCommand>,
     ) {
         self.sync_auto_cleanup_monitors(cx);
 
         // 托盘、热键与低内存通知命令在 GPUI 线程处理。
         cx.spawn(async move |this, cx| {
-            loop {
-                let (command, rx) = smol::unblock(move || {
-                    let result = tray_rx.recv();
-                    (result, tray_rx)
-                })
-                .await;
-                tray_rx = rx;
-
-                let Ok(command) = command else {
-                    break;
-                };
-
+            while let Ok(command) = tray_rx.recv().await {
                 if this
-                    .update(cx, |this, cx| {
-                        dispatch_command(this, command, cx);
-                    })
+                    .update(cx, |app, cx| dispatch_command(app, command, cx))
                     .is_err()
                 {
                     break;
@@ -177,11 +164,12 @@ impl MemoryCleanerApp {
         complete_volume_flush(report)
     }
 
+    fn auto_cleanup_active(&self) -> bool {
+        self.settings.auto_cleanup_enabled && !self.settings.memory_areas().is_empty()
+    }
+
     pub fn run_auto_cleanup(&mut self, source: AutoCleanupSource, cx: &mut Context<Self>) {
-        if !self.settings.auto_cleanup_enabled
-            || self.is_busy()
-            || self.settings.memory_areas().is_empty()
-        {
+        if !self.auto_cleanup_active() || self.is_busy() {
             return;
         }
 
@@ -190,26 +178,23 @@ impl MemoryCleanerApp {
         }
         crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
         self.last_auto_cleanup = Some(Instant::now());
+        if source == AutoCleanupSource::LowMemoryNotification {
+            // 系统通知独立于阈值计时器，丢弃旧的压力计数并按新冷却期调度。
+            self.sync_threshold_cleanup_monitor(cx);
+        }
         self.run_optimize_from(source.into(), cx);
     }
 
     /// 重新评估可配置阈值触发。`above_threshold_ticks`
     /// 在轮询间保留持续压力计数。
     fn poll_auto_cleanup(&mut self, above_threshold_ticks: &mut u32) -> Option<AutoCleanupSource> {
-        if !self.settings.auto_cleanup_enabled || self.is_busy() {
-            return None;
-        }
-
         let threshold = self.settings.auto_cleanup_threshold;
-        if threshold == 0 {
+        if self.is_busy() {
             *above_threshold_ticks = 0;
             return None;
         }
 
-        let memory_load = MemoryStatus::query()
-            .map(|status| status.memory_load)
-            .unwrap_or(0);
-        if memory_load >= threshold {
+        if MemoryStatus::query_load().is_ok_and(|load| load >= threshold) {
             *above_threshold_ticks = above_threshold_ticks.saturating_add(1);
         } else {
             *above_threshold_ticks = 0;
@@ -233,7 +218,7 @@ impl MemoryCleanerApp {
 
     fn sync_low_memory_monitor(&mut self) {
         self.low_memory_monitor.take();
-        if !self.settings.auto_cleanup_enabled {
+        if !self.auto_cleanup_active() {
             return;
         }
 
@@ -248,24 +233,24 @@ impl MemoryCleanerApp {
 
     pub(super) fn sync_threshold_cleanup_monitor(&mut self, cx: &mut Context<Self>) {
         self.threshold_cleanup_task.take();
-        if !threshold_polling_enabled(
-            self.settings.auto_cleanup_enabled,
-            self.settings.auto_cleanup_threshold,
-        ) {
+        if !self.auto_cleanup_active() || self.settings.auto_cleanup_threshold == 0 {
             return;
         }
 
+        let mut delay = threshold_poll_delay(self.last_auto_cleanup.map(|time| time.elapsed()));
         self.threshold_cleanup_task = Some(cx.spawn(async move |this, cx| {
-            let mut above_threshold_ticks: u32 = 0;
+            let mut above_threshold_ticks = 0;
             loop {
-                Timer::after(AUTO_CLEANUP_POLL_INTERVAL).await;
-                let Ok(()) = this.update(cx, |app, cx| {
+                Timer::after(delay).await;
+                let Ok(next_delay) = this.update(cx, |app, cx| {
                     if let Some(source) = app.poll_auto_cleanup(&mut above_threshold_ticks) {
                         app.run_auto_cleanup(source, cx);
                     }
+                    threshold_poll_delay(app.last_auto_cleanup.map(|time| time.elapsed()))
                 }) else {
                     break;
                 };
+                delay = next_delay;
             }
         }));
     }
@@ -302,7 +287,9 @@ impl MemoryCleanerApp {
         self.set_optimize_percent(0.0);
         self.optimize_status.clear();
         self.optimize_has_errors = false;
-        crate::tray::start_spin();
+        if let Some(tray) = &mut self.tray {
+            tray.start_spin(cx);
+        }
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -375,7 +362,9 @@ impl MemoryCleanerApp {
                     app.is_optimizing = false;
                     app.set_optimize_percent(0.0);
                     app.anim_optimize.current = 0.0;
-                    crate::tray::stop_spin();
+                    if let Some(tray) = &mut app.tray {
+                        tray.stop_spin();
+                    }
                     let completed_refs: Vec<&str> = completed.iter().map(|s| s.as_str()).collect();
                     let errors_refs: Vec<&str> = errors.iter().map(|s| s.as_str()).collect();
                     app.optimize_has_errors = !errors.is_empty();

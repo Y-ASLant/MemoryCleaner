@@ -1,9 +1,9 @@
-use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 use gpui_kit::{Keystroke, OperatingSystem};
+use smol::channel::Sender;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -364,7 +364,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
     match msg {
         WM_HOTKEY if wparam.0 == HOTKEY_ID_OPTIMIZE as usize => {
             if let Some(tx) = COMMAND_TX.get() {
-                let _ = tx.send(TrayCommand::Optimize);
+                let _ = tx.try_send(TrayCommand::Optimize);
             }
             LRESULT(0)
         }

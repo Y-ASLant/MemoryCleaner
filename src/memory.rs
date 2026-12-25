@@ -110,7 +110,7 @@ pub struct MemoryStatus {
 }
 
 impl MemoryStatus {
-    pub fn query() -> Result<Self> {
+    fn physical_status() -> Result<MEMORYSTATUSEX> {
         let mut status = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
@@ -119,7 +119,16 @@ impl MemoryStatus {
         unsafe {
             GlobalMemoryStatusEx(&mut status).context("GlobalMemoryStatusEx failed")?;
         }
+        Ok(status)
+    }
 
+    /// 阈值监视只需物理内存负载，不查询系统提交量。
+    pub(crate) fn query_load() -> Result<u32> {
+        Ok(Self::physical_status()?.dwMemoryLoad)
+    }
+
+    pub fn query() -> Result<Self> {
+        let status = Self::physical_status()?;
         let mut performance = PERFORMANCE_INFORMATION::default();
         unsafe {
             GetPerformanceInfo(
@@ -170,6 +179,11 @@ mod tests {
             avail: 4 * 1024 * 1024 * 1024,
             used_percent,
         }
+    }
+
+    #[test]
+    fn threshold_load_is_a_percentage() {
+        assert!(MemoryStatus::query_load().expect("read memory load") <= 100);
     }
 
     #[test]

@@ -35,8 +35,9 @@ impl Global for AppEntityHolder {}
 pub async fn open_main_window(
     cx: &mut AsyncApp,
     settings: Settings,
-    command_tx: std::sync::mpsc::Sender<TrayCommand>,
-    tray_rx: std::sync::mpsc::Receiver<TrayCommand>,
+    tray: Option<Tray>,
+    command_tx: Sender<TrayCommand>,
+    tray_rx: Receiver<TrayCommand>,
     launch_hidden: bool,
 ) -> Result<()> {
     let options = cx.update(|app| window_options(false, app));
@@ -46,7 +47,15 @@ pub async fn open_main_window(
                 window.set_window_title(crate::version::APP_NAME);
 
                 let app_entity = cx.new(|cx| {
-                    MemoryCleanerApp::new(window, cx, settings, command_tx, tray_rx, launch_hidden)
+                    MemoryCleanerApp::new(
+                        window,
+                        cx,
+                        settings,
+                        tray,
+                        command_tx,
+                        tray_rx,
+                        launch_hidden,
+                    )
                 });
                 let _ = win32::window::remove_maximize_button(window);
                 crate::ui::theme::init_light_theme(window, cx);
@@ -116,8 +125,7 @@ impl MemoryCleanerApp {
     }
 
     fn start_memory_refresh(&mut self, cx: &mut Context<Self>) {
-        self.pause_memory_refresh();
-        if !self.window_visible() {
+        if self.memory_refresh_task.is_some() || !self.window_visible() {
             return;
         }
 
@@ -125,10 +133,7 @@ impl MemoryCleanerApp {
             loop {
                 Timer::after(MEMORY_REFRESH_INTERVAL).await;
                 let Ok(()) = this.update(cx, |app, cx| {
-                    if !memory_polling_enabled(app.window_visible()) {
-                        return;
-                    }
-                    if app.refresh_memory() {
+                    if app.window_visible() && app.refresh_memory() {
                         cx.notify();
                         app.sync_tray();
                     }
@@ -188,15 +193,18 @@ impl MemoryCleanerApp {
         self.window.is_some() && self.window_shown
     }
 
-    pub(crate) fn sync_tray(&self) {
-        crate::tray::sync_display(
-            &self.physical,
-            &self.virtual_mem,
-            self.system_working_set.as_ref(),
-            self.window_visible(),
-            self.settings.run_at_startup,
-            self.settings.auto_cleanup_enabled,
-        );
+    pub(crate) fn sync_tray(&mut self) {
+        let window_visible = self.window_visible();
+        if let Some(tray) = &mut self.tray {
+            tray.sync_display(
+                &self.physical,
+                &self.virtual_mem,
+                self.system_working_set.as_ref(),
+                window_visible,
+                self.settings.run_at_startup,
+                self.settings.auto_cleanup_enabled,
+            );
+        }
     }
 
     pub(crate) fn queue_settings_save(&mut self, cx: &mut Context<Self>) {

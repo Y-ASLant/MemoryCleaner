@@ -36,6 +36,18 @@ impl From<AutoCleanupSource> for crate::settings::CleanupHistorySource {
     }
 }
 
+/// 冷却期内只保留到期时判定持续压力所需的最后几次采样。
+pub(crate) fn threshold_poll_delay(elapsed_since_cleanup: Option<Duration>) -> Duration {
+    let Some(elapsed) = elapsed_since_cleanup else {
+        return AUTO_CLEANUP_POLL_INTERVAL;
+    };
+    let sample_window = AUTO_CLEANUP_POLL_INTERVAL * (AUTO_CLEANUP_SUSTAINED_TICKS - 1);
+    AUTO_CLEANUP_THRESHOLD_COOLDOWN
+        .saturating_sub(elapsed)
+        .saturating_sub(sample_window)
+        .max(AUTO_CLEANUP_POLL_INTERVAL)
+}
+
 /// 本轮轮询是否应触发阈值清理。
 pub fn threshold_trigger_due(above_threshold_ticks: u32, cooldown_elapsed: bool) -> bool {
     above_threshold_ticks >= AUTO_CLEANUP_SUSTAINED_TICKS && cooldown_elapsed
@@ -73,6 +85,28 @@ mod tests {
             AUTO_CLEANUP_SUSTAINED_TICKS + 5,
             true
         ));
+    }
+
+    #[test]
+    fn cooldown_leaves_time_for_fresh_sustained_samples() {
+        let mut elapsed = Duration::ZERO;
+        for _ in 0..AUTO_CLEANUP_SUSTAINED_TICKS {
+            elapsed += threshold_poll_delay(Some(elapsed));
+        }
+        assert_eq!(elapsed, AUTO_CLEANUP_THRESHOLD_COOLDOWN);
+    }
+
+    #[test]
+    fn polling_keeps_normal_spacing_near_and_after_cooldown() {
+        let end = AUTO_CLEANUP_THRESHOLD_COOLDOWN;
+        for elapsed in [
+            None,
+            Some(end - Duration::from_secs(1)),
+            Some(end),
+            Some(end * 2),
+        ] {
+            assert_eq!(threshold_poll_delay(elapsed), AUTO_CLEANUP_POLL_INTERVAL);
+        }
     }
 
     #[test]

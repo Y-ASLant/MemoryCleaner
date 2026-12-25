@@ -7,18 +7,18 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::{TitleBar, WindowExt};
 use gpui_kit::*;
 use smol::Timer;
+use smol::channel::{Receiver, Sender};
 
 use crate::anim::{AnimatedValue, SampledAnimatedValue, TimedAnimatedValue, ease_out_cubic};
 use crate::auto_cleanup::{
-    AUTO_CLEANUP_POLL_INTERVAL, AutoCleanupSource, threshold_cooldown_elapsed,
-    threshold_trigger_due,
+    AutoCleanupSource, threshold_cooldown_elapsed, threshold_poll_delay, threshold_trigger_due,
 };
 use crate::locale;
 use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
 use crate::messages::{build_cleanup_result_message, format_cleanup_effect};
 use crate::optimize::{self, MemoryAreas};
 use crate::settings::Settings;
-use crate::tray::{TrayCommand, dispatch_command};
+use crate::tray::{Tray, TrayCommand, dispatch_command};
 use crate::ui::layout::{
     FOOTER_BOTTOM_PADDING, MAIN_CONTENT_PADDING, MAIN_WINDOW_WIDTH, SECTION_GAP,
     settings_reveal_height,
@@ -38,12 +38,6 @@ const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
 const OPTIMIZE_RESULT_DISPLAY: Duration = Duration::from_secs(5);
 const MEMORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const MEMORY_RING_TRANSITION_SECS: f32 = 0.22;
-const fn memory_polling_enabled(window_visible: bool) -> bool {
-    window_visible
-}
-const fn threshold_polling_enabled(auto_cleanup_enabled: bool, threshold: u32) -> bool {
-    auto_cleanup_enabled && threshold > 0
-}
 
 const WINDOW_WIDTH: f32 = MAIN_WINDOW_WIDTH;
 const WINDOW_MIN_WIDTH: f32 = MAIN_WINDOW_WIDTH;
@@ -102,7 +96,8 @@ pub struct MemoryCleanerApp {
     /// 上次自动清理时间；作为阈值冷却的基准。
     last_auto_cleanup: Option<Instant>,
     threshold_cleanup_task: Option<Task<()>>,
-    command_tx: std::sync::mpsc::Sender<TrayCommand>,
+    tray: Option<Tray>,
+    command_tx: Sender<TrayCommand>,
     low_memory_monitor: Option<win32::memory_notification::MemoryNotificationMonitor>,
     pub cleanup_hotkey_recording: bool,
     pub(crate) cleanup_hotkey_failed: bool,
@@ -125,8 +120,9 @@ impl MemoryCleanerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         settings: Settings,
-        command_tx: std::sync::mpsc::Sender<TrayCommand>,
-        tray_rx: std::sync::mpsc::Receiver<TrayCommand>,
+        tray: Option<Tray>,
+        command_tx: Sender<TrayCommand>,
+        tray_rx: Receiver<TrayCommand>,
         launch_hidden: bool,
     ) -> Self {
         crate::log::set_debug_enabled(settings.debug_logging);
@@ -170,6 +166,7 @@ impl MemoryCleanerApp {
             window_shown: !launch_hidden,
             last_auto_cleanup: None,
             threshold_cleanup_task: None,
+            tray,
             command_tx,
             low_memory_monitor: None,
             cleanup_hotkey_recording: false,

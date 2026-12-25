@@ -38,7 +38,7 @@ fn main() {
         return;
     }
 
-    let (command_tx, command_rx) = std::sync::mpsc::channel();
+    let (command_tx, command_rx) = smol::channel::unbounded();
     if let Err(e) = win32::single_instance::ensure_single_instance(command_tx.clone()) {
         log_msg(&e.to_string());
         std::process::exit(0);
@@ -54,13 +54,13 @@ fn main() {
 
     win32::hotkey::bind_command_sender(command_tx.clone());
 
-    if let Err(e) = Tray::install(
+    let tray = Tray::install(
         command_tx.clone(),
         settings.run_at_startup,
         settings.auto_cleanup_enabled,
-    ) {
-        log_msg(&format!("[tray] install failed: {e:#}"));
-    }
+    )
+    .inspect_err(|e| log_msg(&format!("[tray] install failed: {e:#}")))
+    .ok();
 
     let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -81,7 +81,7 @@ fn main() {
         });
 
         cx.spawn(async move |cx| {
-            app::open_main_window(cx, settings, command_tx, command_rx, launch_hidden)
+            app::open_main_window(cx, settings, tray, command_tx, command_rx, launch_hidden)
                 .await
                 .expect("Failed to open window");
         })

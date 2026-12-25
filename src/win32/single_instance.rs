@@ -4,9 +4,10 @@
 //! 第二次启动打开该事件、置位后退出；监视线程将信号转发为
 //! `TrayCommand::ActivateWindow`，使运行中实例显示主窗口。
 
-use anyhow::{Context, Result, anyhow, bail};
-use std::sync::{OnceLock, mpsc::Sender};
+use std::sync::OnceLock;
 
+use anyhow::{Context, Result, anyhow, bail};
+use smol::channel::Sender;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
@@ -94,7 +95,7 @@ fn watcher_loop(event: OwnedWin32Handle, command_tx: Sender<TrayCommand>) {
         if result != WAIT_OBJECT_0 {
             break;
         }
-        if command_tx.send(TrayCommand::ActivateWindow).is_err() {
+        if command_tx.try_send(TrayCommand::ActivateWindow).is_err() {
             break;
         }
     }

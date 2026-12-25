@@ -1,12 +1,9 @@
-use rust_i18n::t;
-
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Mutex, OnceLock};
-use std::thread;
 use std::time::Duration;
 
-use image::{RgbaImage, imageops};
+use image::{Rgba, RgbaImage, imageops};
+use rust_i18n::t;
+use smol::Timer;
+use smol::channel::Sender;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -18,11 +15,6 @@ use crate::memory::{MemorySection, SystemWorkingSet};
 const SPIN_STEP_MS: u64 = 96;
 /// 托盘帧已预缩放一次；动画绝不可再拷贝 512px 源图。
 const TRAY_ICON_SIZE: u32 = 32;
-
-static TRAY: AtomicPtr<Tray> = AtomicPtr::new(std::ptr::null_mut());
-static CMD_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
-static SPIN_GENERATION: AtomicU32 = AtomicU32::new(0);
-static SPIN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct TrayMenuState {
     locale: String,
@@ -78,8 +70,9 @@ pub struct Tray {
     auto_cleanup: CheckMenuItem,
     toggle_window: MenuItem,
     quit: MenuItem,
-    menu_state: Mutex<TrayMenuState>,
-    tooltip: Mutex<Option<String>>,
+    menu_state: TrayMenuState,
+    tooltip: Option<String>,
+    spin: Option<gpui_kit::Task<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,11 +84,6 @@ pub enum TrayCommand {
     /// Windows 报告物理内存不足。
     LowMemory,
     MenuAction(String),
-    /// 托盘图标旋转动画帧（0 = 正立）。仅在 GPUI 线程处理。
-    SetSpinFrame {
-        quarters: u32,
-        generation: u32,
-    },
 }
 
 impl Tray {
@@ -103,8 +91,7 @@ impl Tray {
         tx: Sender<TrayCommand>,
         run_at_startup: bool,
         auto_cleanup_enabled: bool,
-    ) -> anyhow::Result<()> {
-        let _ = CMD_TX.set(tx.clone());
+    ) -> anyhow::Result<Self> {
         install_event_handlers(tx);
 
         let optimize = MenuItem::with_id("optimize", t!("tray.optimize"), true, None);
@@ -133,11 +120,7 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
-        let source = load_icon_source();
-        let icon_frames = build_icon_frames(&source).map(|frame| {
-            let (width, height) = frame.dimensions();
-            icon_from_rgba(frame.into_raw(), width, height)
-        });
+        let icon_frames = build_icon_frames(load_icon_source())?;
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -146,7 +129,7 @@ impl Tray {
             .with_icon(icon_frames[0].clone())
             .build()?;
 
-        let tray = Box::new(Self {
+        Ok(Self {
             icon: tray_icon,
             icon_frames,
             optimize,
@@ -154,110 +137,81 @@ impl Tray {
             auto_cleanup: auto_cleanup_item,
             toggle_window,
             quit,
-            menu_state: Mutex::new(TrayMenuState::new(
+            menu_state: TrayMenuState::new(
                 rust_i18n::locale().as_ref(),
                 true,
                 run_at_startup,
                 auto_cleanup_enabled,
-            )),
-            tooltip: Mutex::new(None),
-        });
-        let leaked = Box::leak(tray);
-        TRAY.store(leaked, Ordering::Release);
-
-        Ok(())
-    }
-}
-
-fn tray() -> Option<&'static Tray> {
-    let ptr = TRAY.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        // SAFETY: `TRAY` 在安装时只写一次，值泄漏至进程生命周期。
-        Some(unsafe { &*ptr })
-    }
-}
-
-fn icon_from_rgba(rgba: Vec<u8>, width: u32, height: u32) -> Icon {
-    Icon::from_rgba(rgba, width, height).unwrap_or_else(|_| {
-        Icon::from_rgba(vec![0, 0, 0, 0], 1, 1).unwrap_or_else(|_| {
-            panic!("tray_icon::Icon::from_rgba rejected a 1x1 transparent buffer")
+            ),
+            tooltip: None,
+            spin: None,
         })
-    })
-}
-
-/// 将方形托盘图标按四分之一圈旋转（0–3）。避免 Windows 上的透明通道技巧。
-pub(crate) fn rotate_quarters(source: &RgbaImage, quarters: u32) -> RgbaImage {
-    match quarters % 4 {
-        0 => source.clone(),
-        1 => imageops::rotate90(source),
-        2 => imageops::rotate180(source),
-        3 => imageops::rotate270(source),
-        _ => unreachable!(),
-    }
-}
-
-/// 托盘安装时一次性构建四帧 90° 旋转图。
-fn build_icon_frames(source: &RgbaImage) -> [RgbaImage; 4] {
-    [
-        rotate_quarters(source, 0),
-        rotate_quarters(source, 1),
-        rotate_quarters(source, 2),
-        rotate_quarters(source, 3),
-    ]
-}
-
-fn set_tray_icon_rotation(quarters: u32) {
-    let Some(tray) = tray() else {
-        return;
-    };
-    let frame = &tray.icon_frames[(quarters % 4) as usize];
-    let _ = tray.icon.set_icon(Some(frame.clone()));
-}
-
-pub fn stop_spin() {
-    let generation = SPIN_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-    SPIN_ACTIVE.store(false, Ordering::Relaxed);
-    if let Some(tx) = CMD_TX.get() {
-        let _ = tx.send(TrayCommand::SetSpinFrame {
-            quarters: 0,
-            generation,
-        });
-    }
-}
-
-pub fn start_spin() {
-    if SPIN_ACTIVE.swap(true, Ordering::Relaxed) {
-        return;
     }
 
-    let generation = SPIN_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-
-    if thread::Builder::new()
-        .name("tray-icon-spin".into())
-        .spawn(move || {
-            let mut quarters = 0u32;
-            loop {
-                if SPIN_GENERATION.load(Ordering::Relaxed) != generation {
-                    break;
-                }
-
-                if let Some(tx) = CMD_TX.get() {
-                    let _ = tx.send(TrayCommand::SetSpinFrame {
-                        quarters,
-                        generation,
-                    });
-                }
-                quarters = quarters.wrapping_add(1);
-
-                thread::sleep(Duration::from_millis(SPIN_STEP_MS));
+    pub(crate) fn start_spin(&mut self, cx: &gpui_kit::App) {
+        // 直接在托盘窗口所属的 GPUI 前台线程更新，阻塞时不积压过期帧。
+        let icon = self.icon.clone();
+        let frames = self.icon_frames.clone();
+        self.spin = Some(cx.spawn(async move |_| {
+            for frame in frames.iter().cycle().skip(1) {
+                Timer::after(Duration::from_millis(SPIN_STEP_MS)).await;
+                let _ = icon.set_icon(Some(frame.clone()));
             }
-        })
-        .is_err()
-    {
-        SPIN_ACTIVE.store(false, Ordering::Relaxed);
+        }));
     }
+
+    pub(crate) fn stop_spin(&mut self) {
+        self.spin.take();
+        let _ = self.icon.set_icon(Some(self.icon_frames[0].clone()));
+    }
+
+    pub(crate) fn sync_display(
+        &mut self,
+        physical: &MemorySection,
+        virtual_mem: &MemorySection,
+        system_working_set: Option<&SystemWorkingSet>,
+        window_visible: bool,
+        run_at_startup: bool,
+        auto_cleanup_enabled: bool,
+    ) {
+        let tooltip = format_memory_tooltip(physical, virtual_mem, system_working_set);
+        if self.tooltip.as_ref() != Some(&tooltip) && self.icon.set_tooltip(Some(&tooltip)).is_ok()
+        {
+            self.tooltip = Some(tooltip);
+        }
+
+        if !self.menu_state.changed(
+            rust_i18n::locale().as_ref(),
+            window_visible,
+            run_at_startup,
+            auto_cleanup_enabled,
+        ) {
+            return;
+        }
+        self.optimize.set_text(t!("tray.optimize"));
+        self.quit.set_text(t!("tray.quit"));
+        self.run_at_startup.set_text(t!("settings.run_at_startup"));
+        self.run_at_startup.set_checked(run_at_startup);
+        self.auto_cleanup.set_text(t!("settings.auto_cleanup"));
+        self.auto_cleanup.set_checked(auto_cleanup_enabled);
+        self.toggle_window.set_text(if window_visible {
+            t!("tray.hide_window")
+        } else {
+            t!("tray.show_window")
+        });
+    }
+}
+
+fn icon_from_rgba(frame: RgbaImage) -> anyhow::Result<Icon> {
+    let (width, height) = frame.dimensions();
+    Ok(Icon::from_rgba(frame.into_raw(), width, height)?)
+}
+
+fn build_icon_frames(source: RgbaImage) -> anyhow::Result<[Icon; 4]> {
+    let right = icon_from_rgba(imageops::rotate90(&source))?;
+    let inverted = icon_from_rgba(imageops::rotate180(&source))?;
+    let left = icon_from_rgba(imageops::rotate270(&source))?;
+    Ok([icon_from_rgba(source)?, right, inverted, left])
 }
 
 pub fn format_memory_tooltip(
@@ -265,73 +219,20 @@ pub fn format_memory_tooltip(
     virtual_mem: &MemorySection,
     system_working_set: Option<&SystemWorkingSet>,
 ) -> String {
-    let mut lines = vec![t!("tray.tooltip", percent = physical.percent_label()).to_string()];
-    lines.push(
+    format!(
+        "{}\n{}\n{}",
+        t!("tray.tooltip", percent = physical.percent_label()),
         t!(
             "tray.tooltip_virtual",
             percent = virtual_mem.percent_label()
-        )
-        .to_string(),
-    );
-    lines.push(
+        ),
         t!(
             "tray.tooltip_system_working_set",
             current = system_working_set
                 .map(|value| crate::memory::MemoryStatus::format_bytes(value.current))
                 .unwrap_or_else(|| "—".into()),
-        )
-        .to_string(),
-    );
-    lines.join("\n")
-}
-
-pub fn sync_display(
-    physical: &MemorySection,
-    virtual_mem: &MemorySection,
-    system_working_set: Option<&SystemWorkingSet>,
-    window_visible: bool,
-    run_at_startup: bool,
-    auto_cleanup_enabled: bool,
-) {
-    let Some(tray) = tray() else {
-        return;
-    };
-
-    let tooltip = format_memory_tooltip(physical, virtual_mem, system_working_set);
-    {
-        let mut previous = tray
-            .tooltip
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if previous.as_ref() != Some(&tooltip) && tray.icon.set_tooltip(Some(&tooltip)).is_ok() {
-            *previous = Some(tooltip);
-        }
-    }
-    let locale = rust_i18n::locale();
-    let menu_changed = tray
-        .menu_state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .changed(
-            locale.as_ref(),
-            window_visible,
-            run_at_startup,
-            auto_cleanup_enabled,
-        );
-    if !menu_changed {
-        return;
-    }
-    tray.optimize.set_text(t!("tray.optimize"));
-    tray.quit.set_text(t!("tray.quit"));
-    tray.run_at_startup.set_text(t!("settings.run_at_startup"));
-    tray.run_at_startup.set_checked(run_at_startup);
-    tray.auto_cleanup.set_text(t!("settings.auto_cleanup"));
-    tray.auto_cleanup.set_checked(auto_cleanup_enabled);
-    tray.toggle_window.set_text(if window_visible {
-        t!("tray.hide_window")
-    } else {
-        t!("tray.show_window")
-    });
+        ),
+    )
 }
 
 fn install_event_handlers(tx: Sender<TrayCommand>) {
@@ -343,25 +244,22 @@ fn install_event_handlers(tx: Sender<TrayCommand>) {
                 button_state: MouseButtonState::Up,
                 ..
             } => {
-                let _ = tx.send(TrayCommand::ActivateWindow);
+                let _ = tx.try_send(TrayCommand::ActivateWindow);
             }
             TrayIconEvent::Enter { .. } => {
-                let _ = tx.send(TrayCommand::RefreshTooltip);
+                let _ = tx.try_send(TrayCommand::RefreshTooltip);
             }
             _ => {}
         }
     }));
 
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-        let _ = tx.send(TrayCommand::MenuAction(event.id().0.clone()));
+        let _ = tx.try_send(TrayCommand::MenuAction(event.id().0.clone()));
     })));
 }
 
 fn load_icon_source() -> RgbaImage {
-    load_app_icon_rgba().unwrap_or_else(|_| {
-        let (rgba, width, height) = fallback_icon_rgba();
-        RgbaImage::from_raw(width, height, rgba).expect("fallback icon rgba")
-    })
+    load_app_icon_rgba().unwrap_or_else(|_| fallback_icon_rgba())
 }
 
 fn load_app_icon_rgba() -> anyhow::Result<RgbaImage> {
@@ -371,32 +269,21 @@ fn load_app_icon_rgba() -> anyhow::Result<RgbaImage> {
         .resize(
             TRAY_ICON_SIZE,
             TRAY_ICON_SIZE,
-            image::imageops::FilterType::Lanczos3,
+            imageops::FilterType::Lanczos3,
         )
-        .to_rgba8())
+        .into_rgba8())
 }
 
-fn fallback_icon_rgba() -> (Vec<u8>, u32, u32) {
-    let width = 16u32;
-    let height = 16u32;
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-
-    for y in 0..height {
-        for x in 0..width {
-            let idx = ((y * width + x) * 4) as usize;
-            let dx = x as f32 - 7.5;
-            let dy = y as f32 - 7.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < 7.0 {
-                rgba[idx] = 39;
-                rgba[idx + 1] = 174;
-                rgba[idx + 2] = 96;
-                rgba[idx + 3] = 255;
-            }
+fn fallback_icon_rgba() -> RgbaImage {
+    RgbaImage::from_fn(16, 16, |x, y| {
+        let dx = x as f32 - 7.5;
+        let dy = y as f32 - 7.5;
+        if dx * dx + dy * dy < 49.0 {
+            Rgba([39, 174, 96, 255])
+        } else {
+            Rgba([0; 4])
         }
-    }
-
-    (rgba, width, height)
+    })
 }
 
 pub fn dispatch_command(
@@ -415,17 +302,6 @@ pub fn dispatch_command(
             app.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx)
         }
         TrayCommand::MenuAction(action) => app.handle_tray_action(&action, cx),
-        TrayCommand::SetSpinFrame {
-            quarters,
-            generation,
-        } => {
-            if generation != SPIN_GENERATION.load(Ordering::Relaxed) {
-                return;
-            }
-            if quarters == 0 || SPIN_ACTIVE.load(Ordering::Relaxed) {
-                set_tray_icon_rotation(quarters);
-            }
-        }
     }
 }
 

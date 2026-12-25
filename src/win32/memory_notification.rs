@@ -1,7 +1,8 @@
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
+use smol::channel::Sender;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Memory::{
     CreateMemoryResourceNotification, HighMemoryResourceNotification, LowMemoryResourceNotification,
@@ -101,7 +102,7 @@ fn run(
         if wait_or_stop(&low, stop_event)? == WaitOutcome::Stop {
             return Ok(());
         }
-        if command_tx.send(TrayCommand::LowMemory).is_err() {
+        if command_tx.try_send(TrayCommand::LowMemory).is_err() {
             return Ok(());
         }
 
@@ -125,7 +126,7 @@ mod tests {
 
     #[test]
     fn monitor_stops_when_dropped() {
-        let (command_tx, _command_rx) = std::sync::mpsc::channel();
+        let (command_tx, _command_rx) = smol::channel::unbounded();
         let monitor =
             MemoryNotificationMonitor::start(command_tx).expect("start low-memory monitor");
         drop(monitor);
