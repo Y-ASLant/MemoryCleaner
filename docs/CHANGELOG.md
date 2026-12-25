@@ -6,12 +6,16 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
 ### 新增
 
-- 托盘右键菜单顶部显示当前版本号。
+- 支持繁体中文（`zh-TW`）。跟随系统时，台湾、香港和澳门的中文界面自动使用繁体。
+- 托盘右键菜单顶部显示当前版本号，Windows 禁用通知时在菜单中提示。
 
 ### 变更
 
+- 清理成功通知优先显示释放量和内存占用变化，部分失败时仍列出失败项。
 - 减小单文件程序体积，托盘图标和任务栏字体仍内置，无需安装额外资源。
 
 ### 修复
@@ -59,12 +63,16 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
 ### Added
 
-- Show the current version at the top of the tray menu.
+- Added Traditional Chinese (`zh-TW`). Automatic language selection uses it for Chinese Windows interfaces in Taiwan, Hong Kong and Macao.
+- Show the current version at the top of the tray menu and indicate when Windows blocks notifications.
 
 ### Changed
 
+- Successful cleanup notifications highlight memory freed and the change in usage. Partial failures still list the affected items.
 - Reduced the size of the standalone executable while keeping tray icons and the taskbar font embedded.
 
 ### Fixed
@@ -104,6 +112,7 @@ Initial release.
 - **Debug log**: optional `App.log` beside exe (≤ 2 MiB single file).
 - **Product identity**: `MemoryCleanerLite.exe`, `%APPDATA%\MemoryCleanerLite`, separate mutex / startup task / AUMID. Release tag may be `v1.0.0-lite`.
 
-[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.1.0-lite...HEAD
+[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.0-lite...HEAD
+[1.2.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.2.0-lite
 [1.1.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.1.0-lite
 [1.0.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.0.0-lite
