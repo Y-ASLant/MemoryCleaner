@@ -288,6 +288,9 @@ fn build_menu_items(settings: &Settings) -> MenuItems {
 
 fn build_root_menu(items: &MenuItems) -> Menu {
     let menu = Menu::new();
+    let title = concat!("v", env!("CARGO_PKG_VERSION"));
+    let _ = menu.append(&MenuItem::with_id("version", title, false, None));
+    let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&items.optimize);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
@@ -709,13 +712,27 @@ mod tests {
 
     #[test]
     fn traditional_chinese_menu_has_one_selected_language() {
+        use tray_icon::menu::ContextMenu;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuState, GetMenuStringW, HMENU, MF_BYPOSITION, MF_DISABLED, MF_GRAYED,
+        };
+
         crate::locale::with_locale("zh-TW", || {
             let settings = super::Settings {
                 language: "zh-TW".into(),
                 ..Default::default()
             };
             let items = super::build_menu_items(&settings);
-            let _root = super::build_root_menu(&items);
+            let root = super::build_root_menu(&items);
+            let popup = HMENU(root.hpopupmenu() as _);
+            let mut title = [0u16; 128];
+            let len = unsafe { GetMenuStringW(popup, 0, Some(&mut title), MF_BYPOSITION) };
+            assert_eq!(
+                String::from_utf16_lossy(&title[..len as usize]),
+                concat!("v", env!("CARGO_PKG_VERSION"))
+            );
+            let state = unsafe { GetMenuState(popup, 0, MF_BYPOSITION) };
+            assert_ne!(state & (MF_DISABLED | MF_GRAYED).0, 0);
             assert_eq!(items.sub_language.items().len(), 4);
             assert_eq!(items.lang_tw.text(), "繁體中文（台灣）");
             assert!(items.lang_tw.is_checked());

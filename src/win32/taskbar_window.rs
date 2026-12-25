@@ -1233,6 +1233,56 @@ mod tests {
     }
 
     #[test]
+    fn taskbar_font_covers_metric_labels_without_font_fallback() {
+        use windows::Win32::Graphics::Gdi::{
+            GGI_MARK_NONEXISTING_GLYPHS, GetGlyphIndicesW, GetTextFaceW,
+        };
+
+        let mut text: Vec<u16> = (0x20..=0x7e).collect();
+        let unavailable = CpuNetworkSnapshot::unavailable();
+        for label in [
+            cell_cpu(&unavailable.cpu_label()),
+            cell_ram(&MemorySection::unavailable("").percent_label()),
+            cell_up(&unavailable.upload_label()),
+            cell_down(&unavailable.download_label()),
+        ] {
+            text.extend(label.encode_utf16());
+        }
+        for rate in [1.0, 1024.0, 1048576.0, 1073741824.0] {
+            text.extend(crate::system_metrics::format_rate(rate).encode_utf16());
+        }
+
+        let font = create_font(96, DEFAULT_FONT_POINT_SIZE).unwrap();
+        let mut face = [0u16; 64];
+        let mut glyphs = vec![0u16; text.len()];
+        let count = unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let previous = SelectObject(dc, font.into());
+            GetTextFaceW(dc, Some(&mut face));
+            let count = GetGlyphIndicesW(
+                dc,
+                PCWSTR(text.as_ptr()),
+                text.len() as i32,
+                glyphs.as_mut_ptr(),
+                GGI_MARK_NONEXISTING_GLYPHS,
+            );
+            let _ = SelectObject(dc, previous);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(font.into());
+            count
+        };
+        assert_eq!(
+            String::from_utf16_lossy(&face).trim_end_matches('\0'),
+            FONT_FACE
+        );
+        assert_eq!(count as usize, text.len());
+        for (code, glyph) in text.into_iter().zip(glyphs) {
+            assert_ne!(glyph, u16::MAX, "missing U+{code:04X}");
+        }
+    }
+
+    #[test]
     fn measure_size_positive() {
         ensure_font_loaded();
         let font = create_font(96, DEFAULT_FONT_POINT_SIZE).expect("font");

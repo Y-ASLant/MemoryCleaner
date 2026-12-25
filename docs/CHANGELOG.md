@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 托盘右键菜单顶部显示当前版本号。
+
 ### 变更
 
 - 减小单文件程序体积，托盘图标和任务栏字体仍内置，无需安装额外资源。
@@ -54,6 +58,10 @@
 **Memory Cleaner Lite**. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Added
+
+- Show the current version at the top of the tray menu.
 
 ### Changed
 
