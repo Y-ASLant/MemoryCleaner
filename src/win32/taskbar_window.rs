@@ -5,7 +5,7 @@
 //! 不用 DirectComposition 合成交换链：那条路径要等 `Present` 翻转，被任务栏重绘打断时会露出半帧。
 //! 仅主线程调用。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -33,13 +33,13 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GWL_EXSTYLE,
-    GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-    SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GA_PARENT,
+    GetAncestor, GetWindowRect, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW,
+    SW_SHOWNOACTIVATE, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_NCDESTROY, WM_PAINT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{BSTR, PCWSTR, w};
 
@@ -75,6 +75,9 @@ const SLOT_CPU: &str = "CPU: 100%";
 const SLOT_RAM: &str = "RAM: 100%";
 
 thread_local! {
+    // DestroyWindow / COM 可同步重入窗口过程。句柄只在这里持有，销毁时立即失效，
+    // 不借用 STATE，也不靠 IsWindow 判断已复用的 HWND。
+    static SURFACE: Cell<Option<HWND>> = const { Cell::new(None) };
     static STATE: RefCell<Option<TaskbarWindowState>> = const { RefCell::new(None) };
     static WIDGETS_CACHE: RefCell<WidgetsBoardCache> = const {
         RefCell::new(WidgetsBoardCache {
@@ -98,7 +101,7 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 static FONT_LOADED: OnceLock<bool> = OnceLock::new();
 
 struct TaskbarWindowState {
-    hwnd: HWND,
+    taskbar: Option<HWND>,
     enabled: bool,
     /// 已 SetParent 到任务栏（TM 路径）。
     embedded: bool,
@@ -106,8 +109,10 @@ struct TaskbarWindowState {
     down: String,
     cpu: String,
     ram: String,
+    // 保留测量尺寸；任务栏暂时变窄时只裁剪实际表面。
     width: i32,
     height: i32,
+    surface_size: (i32, i32),
     pos_x: i32,
     pos_y: i32,
     font: HFONT,
@@ -135,21 +140,52 @@ fn cell_ram(ram: &str) -> String {
     format!("RAM: {ram}")
 }
 
-pub fn install(font_point_size: u32) -> anyhow::Result<()> {
-    ensure_class()?;
-    ensure_font_loaded();
+pub fn install(font_point_size: u32, enabled: bool) -> anyhow::Result<()> {
+    let taskbar = find_taskbar();
+    let mut state = new_state(font_point_size, taskbar)?;
+    state.enabled = enabled;
+    shutdown();
+    relocate_and_paint(&mut state, taskbar, true);
+    STATE.set(Some(state));
+    Ok(())
+}
 
+fn new_state(font_point_size: u32, taskbar: Option<HWND>) -> anyhow::Result<TaskbarWindowState> {
+    ensure_class()?;
     let font_point_size = crate::settings::normalize_font_point_size(font_point_size) as i32;
-    let dpi = taskbar_dpi();
+    let dpi = window_dpi(taskbar.unwrap_or_default());
     let font = create_font(dpi, font_point_size)?;
     let up = cell_up("—");
     let down = cell_down("—");
     let cpu = cell_cpu("—");
     let ram = cell_ram("—");
-    let (width, height) = measure_grid(font, &up, &down, &cpu, &ram)?;
+    let (width, height) = measure_grid(font, &up, &down, &cpu, &ram).inspect_err(|_| unsafe {
+        let _ = DeleteObject(font.into());
+    })?;
+    Ok(TaskbarWindowState {
+        taskbar: None,
+        enabled: true,
+        embedded: false,
+        up,
+        down,
+        cpu,
+        ram,
+        width,
+        height,
+        surface_size: (0, 0),
+        pos_x: i32::MIN,
+        pos_y: i32::MIN,
+        font,
+        font_point_size,
+        dpi,
+        light_text: !system_uses_light_theme().unwrap_or(false),
+        theme_checked_at: Instant::now(),
+        geom_checked_at: Instant::now(),
+    })
+}
 
-    let module = unsafe { GetModuleHandleW(None)? };
-    let hwnd = unsafe {
+fn create_surface(width: i32, height: i32) -> windows::core::Result<HWND> {
+    unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             CLASS_NAME,
@@ -161,53 +197,18 @@ pub fn install(font_point_size: u32) -> anyhow::Result<()> {
             height,
             None,
             None::<HMENU>,
-            Some(module.into()),
+            Some(GetModuleHandleW(None)?.into()),
             None,
         )
-    }?;
+    }
+}
 
-    let embedded = find_taskbar().is_some_and(|taskbar| try_embed(hwnd, taskbar));
-    STATE.with(|cell| {
-        *cell.borrow_mut() = Some(TaskbarWindowState {
-            hwnd,
-            enabled: true,
-            embedded,
-            up,
-            down,
-            cpu,
-            ram,
-            width,
-            height,
-            pos_x: i32::MIN,
-            pos_y: i32::MIN,
-            font,
-            font_point_size,
-            dpi,
-            light_text: !system_uses_light_theme().unwrap_or(false),
-            theme_checked_at: Instant::now(),
-            geom_checked_at: Instant::now(),
-        });
-    });
-
-    STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            unsafe {
-                let _ = ShowWindow(state.hwnd, SW_SHOWNOACTIVATE);
-            }
-            relocate_and_paint(state, true);
+fn destroy_surface() {
+    if let Some(hwnd) = SURFACE.get() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
-    });
-
-    crate::log_msg(&format!(
-        "[taskbar-window] installed ({}, font={font_point_size}pt dpi={dpi} h={})",
-        if embedded {
-            "SetParent embed"
-        } else {
-            "TOPMOST fallback"
-        },
-        font_height_px(dpi, font_point_size),
-    ));
-    Ok(())
+    }
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -216,15 +217,15 @@ pub fn set_enabled(enabled: bool) {
         let Some(state) = guard.as_mut() else {
             return;
         };
-        state.enabled = enabled;
-        unsafe {
-            let _ = ShowWindow(
-                state.hwnd,
-                if enabled { SW_SHOWNOACTIVATE } else { SW_HIDE },
-            );
+        if state.enabled == enabled {
+            return;
         }
+        state.enabled = enabled;
         if enabled {
-            relocate_and_paint(state, true);
+            state.geom_checked_at = Instant::now();
+            relocate_and_paint(state, find_taskbar(), true);
+        } else {
+            destroy_surface();
         }
     });
 }
@@ -253,8 +254,8 @@ pub fn set_font_point_size(font_point_size: u32) {
             state.width = w;
             state.height = h;
         }
-        if state.enabled {
-            relocate_and_paint(state, true);
+        if state.enabled && SURFACE.get().is_some() {
+            relocate_and_paint(state, find_taskbar(), true);
         }
     });
 }
@@ -270,14 +271,19 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
         }
 
         let old_size = (state.width, state.height);
-        let due = needs_placement(state.pos_x == i32::MIN, state.geom_checked_at.elapsed());
-        let dpi = if due { taskbar_dpi() } else { state.dpi };
+        let due = geometry_due(state.geom_checked_at.elapsed());
+        let taskbar = if due { find_taskbar() } else { state.taskbar };
+        let dpi = if due {
+            taskbar.map(window_dpi).unwrap_or(state.dpi)
+        } else {
+            state.dpi
+        };
         let mut font_changed = false;
-        if dpi != state.dpi && dpi > 0 {
+        if dpi != state.dpi
+            && let Ok(font) = create_font(dpi, state.font_point_size)
+        {
             state.dpi = dpi;
             font_changed = true;
-        }
-        if font_changed && let Ok(font) = create_font(state.dpi, state.font_point_size) {
             unsafe {
                 let _ = DeleteObject(state.font.into());
             }
@@ -330,48 +336,95 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
         }
 
         let content_changed = text_changed || theme_changed || font_changed;
-        if due || font_changed || old_size != (state.width, state.height) {
+        if due {
             state.geom_checked_at = Instant::now();
-            relocate_and_paint(state, content_changed);
-        } else if content_changed {
-            present_layered(state);
-        }
-    });
-}
-
-pub fn shutdown() {
-    STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().take() {
-            unsafe {
-                let _ = DestroyWindow(state.hwnd);
-                let _ = DeleteObject(state.font.into());
+            relocate_and_paint(state, taskbar, content_changed);
+        } else if let Some(hwnd) = SURFACE.get() {
+            if old_size != (state.width, state.height) {
+                relocate_and_paint(state, find_taskbar(), true);
+            } else if content_changed && !present_layered(state, hwnd) {
+                destroy_surface();
             }
         }
     });
 }
 
-/// 几何不变且内容未变 → 什么都不做。
-fn needs_placement(unplaced: bool, elapsed: Duration) -> bool {
-    unplaced || elapsed >= GEOMETRY_RECHECK
+pub fn shutdown() {
+    let state = STATE.take();
+    destroy_surface();
+    if let Some(state) = state {
+        unsafe {
+            let _ = DeleteObject(state.font.into());
+        }
+    }
+}
+
+fn geometry_due(elapsed: Duration) -> bool {
+    elapsed >= GEOMETRY_RECHECK
 }
 
 fn position_changed(previous: i32, current: i32) -> bool {
     previous.abs_diff(current) > GEOMETRY_SLACK_PX
 }
 
-fn relocate_and_paint(state: &mut TaskbarWindowState, content_changed: bool) {
-    ensure_embedded(state);
-
+fn relocate_and_paint(
+    state: &mut TaskbarWindowState,
+    taskbar: Option<HWND>,
+    content_changed: bool,
+) {
+    if !state.enabled {
+        return;
+    }
+    let Some(taskbar) = taskbar else {
+        destroy_surface();
+        state.taskbar = None;
+        return;
+    };
+    if state.taskbar != Some(taskbar) {
+        destroy_surface();
+        state.taskbar = Some(taskbar);
+        WIDGETS_CACHE.with_borrow_mut(|cache| cache.checked_at = None);
+    }
     let Some((screen_x, screen_y, width, height)) =
-        compute_screen_placement(state.width, state.height)
+        compute_screen_placement(taskbar, state.width, state.height)
     else {
+        destroy_surface();
         return;
     };
 
-    let geometry_changed = position_changed(state.pos_x, screen_x)
+    if let Some(hwnd) = SURFACE.get()
+        && state.embedded
+        && unsafe { GetAncestor(hwnd, GA_PARENT) } != taskbar
+    {
+        destroy_surface();
+    }
+    let fresh = SURFACE.get().is_none();
+    let hwnd = if let Some(hwnd) = SURFACE.get() {
+        hwnd
+    } else {
+        let Ok(hwnd) = create_surface(width, height) else {
+            return;
+        };
+        SURFACE.set(Some(hwnd));
+        // SetParent 返回旧父窗口，原来无父窗口时 NULL 也可能成功。
+        unsafe {
+            let _ = SetParent(hwnd, Some(taskbar));
+            if SURFACE.get() != Some(hwnd) {
+                return;
+            }
+            state.embedded = GetAncestor(hwnd, GA_PARENT) == taskbar;
+            if !state.embedded && GetWindowRect(taskbar, &mut RECT::default()).is_err() {
+                destroy_surface();
+                return;
+            }
+        }
+        hwnd
+    };
+
+    let geometry_changed = fresh
+        || position_changed(state.pos_x, screen_x)
         || position_changed(state.pos_y, screen_y)
-        || state.width.abs_diff(width) > 2
-        || state.height.abs_diff(height) > 2;
+        || state.surface_size != (width, height);
 
     if !geometry_changed && !content_changed {
         return;
@@ -383,10 +436,9 @@ fn relocate_and_paint(state: &mut TaskbarWindowState, content_changed: bool) {
                 x: screen_x,
                 y: screen_y,
             };
-            if let Some(taskbar) = find_taskbar() {
-                unsafe {
-                    let _ = ScreenToClient(taskbar, &mut pt);
-                }
+            if !unsafe { ScreenToClient(taskbar, &mut pt) }.as_bool() {
+                destroy_surface();
+                return;
             }
             (
                 pt.x,
@@ -412,77 +464,39 @@ fn relocate_and_paint(state: &mut TaskbarWindowState, content_changed: bool) {
             )
         };
 
-        let _ = unsafe { SetWindowPos(state.hwnd, insert_after, x, y, width, height, flags) };
+        if SURFACE.get() != Some(hwnd)
+            || unsafe { SetWindowPos(hwnd, insert_after, x, y, width, height, flags) }.is_err()
+        {
+            destroy_surface();
+            return;
+        }
         state.pos_x = screen_x;
         state.pos_y = screen_y;
-        state.width = width;
-        state.height = height;
+        state.surface_size = (width, height);
     }
 
-    present_layered(state);
-}
-
-fn ensure_embedded(state: &mut TaskbarWindowState) {
-    let Some(taskbar) = find_taskbar() else {
-        state.embedded = false;
-        return;
-    };
-
-    // WS_POPUP + SetParent 后 IsChild 常年 false；误用会每秒 re-SetParent → 闪。
-    // 以 GetParent == taskbar 为准。GetParent 失败不等于丢嵌，不在热路径重嵌。
-    match unsafe { GetParent(state.hwnd).ok() } {
-        Some(parent) if parent == taskbar => {
-            state.embedded = true;
+    if !present_layered(state, hwnd) {
+        destroy_surface();
+    } else if fresh && SURFACE.get() == Some(hwnd) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        Some(_) if state.embedded => {
-            if try_embed(state.hwnd, taskbar) {
-                state.embedded = true;
-                crate::log_msg("[taskbar-window] SetParent re-embed ok");
-            } else {
-                state.embedded = false;
-                apply_topmost_exstyle(state.hwnd, true);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn try_embed(hwnd: HWND, taskbar: HWND) -> bool {
-    unsafe {
-        match SetParent(hwnd, Some(taskbar)) {
-            Ok(_) => {
-                apply_topmost_exstyle(hwnd, false);
-                true
-            }
-            Err(err) => {
-                crate::log_msg(&format!("[taskbar-window] SetParent failed: {err}"));
-                apply_topmost_exstyle(hwnd, true);
-                false
-            }
-        }
-    }
-}
-
-fn apply_topmost_exstyle(hwnd: HWND, topmost: bool) {
-    unsafe {
-        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let bit = WS_EX_TOPMOST.0 as isize;
-        if topmost {
-            ex |= bit;
-        } else {
-            ex &= !bit;
-        }
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
     }
 }
 
 /// 屏幕坐标：贴通知区左侧，并避让右侧天气/小组件板。
-fn compute_screen_placement(width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
-    let taskbar = find_taskbar()?;
+fn compute_screen_placement(
+    taskbar: HWND,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
     let mut bar = RECT::default();
     unsafe { GetWindowRect(taskbar, &mut bar) }.ok()?;
     let bar_w = bar.right - bar.left;
     let bar_h = bar.bottom - bar.top;
+    if bar_w <= 0 || bar_h <= 0 {
+        return None;
+    }
     let horizontal = bar_w >= bar_h;
 
     let height = height.min(bar_h.max(1));
@@ -688,7 +702,7 @@ fn ensure_class() -> anyhow::Result<()> {
     let atom = unsafe { RegisterClassW(&class) };
     if atom == 0 {
         let err = windows::core::Error::from_thread();
-        if err.code().0 as u32 != 1410 {
+        if err.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
             return Err(anyhow::anyhow!("RegisterClassW failed: {err}"));
         }
     }
@@ -702,10 +716,6 @@ fn find_taskbar() -> Option<HWND> {
 
 fn find_notify(taskbar: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), None).ok() }
-}
-
-fn taskbar_dpi() -> i32 {
-    window_dpi(find_taskbar().unwrap_or_default())
 }
 
 fn window_dpi(hwnd: HWND) -> i32 {
@@ -919,18 +929,17 @@ impl Drop for SelectedBitmap {
 }
 
 /// 光栅化并 `UpdateLayeredWindow`：同一 DIB，避免中间 `Vec` 与二次位图。
-fn present_layered(state: &TaskbarWindowState) {
-    let w = state.width.max(1);
-    let h = state.height.max(1);
+fn present_layered(state: &TaskbarWindowState, hwnd: HWND) -> bool {
+    let (w, h) = state.surface_size;
     unsafe {
         let screen = GetDC(None);
         if screen.is_invalid() {
-            return;
+            return false;
         }
         let mem = CreateCompatibleDC(Some(screen));
         let _ = ReleaseDC(None, screen);
         if mem.is_invalid() {
-            return;
+            return false;
         }
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -947,17 +956,17 @@ fn present_layered(state: &TaskbarWindowState) {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let Ok(dib) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
             let _ = DeleteDC(mem);
-            return;
+            return false;
         };
         if bits.is_null() {
             let _ = DeleteObject(HGDIOBJ(dib.0));
             let _ = DeleteDC(mem);
-            return;
+            return false;
         }
         let Some(selected) = SelectedBitmap::new(mem, dib) else {
             let _ = DeleteObject(dib.into());
             let _ = DeleteDC(mem);
-            return;
+            return false;
         };
         let old_font = SelectObject(mem, state.font.into());
         let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
@@ -1014,21 +1023,24 @@ fn present_layered(state: &TaskbarWindowState) {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let _ = UpdateLayeredWindow(
-            state.hwnd,
-            None,
-            None,
-            Some(&size),
-            Some(mem),
-            Some(&src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
+        let presented = SURFACE.get() == Some(hwnd)
+            && UpdateLayeredWindow(
+                hwnd,
+                None,
+                None,
+                Some(&size),
+                Some(mem),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok();
         let _ = SelectObject(mem, old_font);
         drop(selected);
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem);
+        presented
     }
 }
 
@@ -1078,7 +1090,12 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_LBUTTONUP => LRESULT(0),
         WM_RBUTTONDOWN | WM_RBUTTONUP => LRESULT(0),
-        WM_DESTROY => LRESULT(0),
+        WM_DESTROY | WM_NCDESTROY => {
+            if SURFACE.get() == Some(hwnd) {
+                SURFACE.set(None);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1092,9 +1109,96 @@ mod tests {
         assert!(position_changed(i32::MIN, 1800));
         assert!(position_changed(-1920, 1920));
         assert!(!position_changed(-2, 0));
-        assert!(needs_placement(true, Duration::ZERO));
-        assert!(!needs_placement(false, Duration::from_secs(1)));
-        assert!(needs_placement(false, GEOMETRY_RECHECK));
+        assert!(!geometry_due(Duration::ZERO));
+        assert!(!geometry_due(GEOMETRY_RECHECK - Duration::from_nanos(1)));
+        assert!(geometry_due(GEOMETRY_RECHECK));
+    }
+
+    #[test]
+    fn disabled_strip_does_not_create_a_surface_on_startup() {
+        install(10, false).unwrap();
+        assert!(SURFACE.get().is_none());
+        shutdown();
+    }
+
+    #[test]
+    fn strip_recovers_after_native_destruction_without_touching_explorer() {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_VISIBLE};
+
+        // 隐藏的纵向宿主，不访问真实任务栏或小组件 UIA。
+        let mut state = new_state(10, None).unwrap();
+        state.cpu = cell_cpu("42%");
+        let font = state.font;
+        relocate_and_paint(&mut state, None, true);
+        assert!(SURFACE.get().is_none());
+        STATE.set(Some(state));
+        let host = create_surface(640, 800).unwrap();
+        let refresh = |taskbar| {
+            STATE.with_borrow_mut(|slot| {
+                relocate_and_paint(slot.as_mut().unwrap(), taskbar, false);
+            })
+        };
+        refresh(Some(host));
+        let first = SURFACE.get().unwrap();
+        assert_eq!(unsafe { GetAncestor(first, GA_PARENT) }, host);
+        refresh(Some(host));
+        assert_eq!(SURFACE.get(), Some(first));
+
+        // 窗口过程与 STATE 的可变借用重入；原生销毁后不能再使用旧句柄。
+        STATE.with_borrow_mut(|_| unsafe { DestroyWindow(first).unwrap() });
+        assert!(SURFACE.get().is_none());
+        refresh(Some(host));
+        let recovered = SURFACE.get().unwrap();
+        STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            assert_eq!(state.font, font);
+            assert_eq!(state.cpu, "CPU: 42%");
+            assert_eq!(unsafe { GetAncestor(recovered, GA_PARENT) }, host);
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(recovered, &mut rect).unwrap() };
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                (state.width, state.height)
+            );
+            assert_ne!(
+                unsafe { GetWindowLongPtrW(recovered, GWL_STYLE) } as u32 & WS_VISIBLE.0,
+                0
+            );
+            assert!(present_layered(state, recovered));
+        });
+
+        refresh(None);
+        assert!(SURFACE.get().is_none());
+        refresh(Some(host));
+        assert!(SURFACE.get().is_some());
+        set_enabled(false);
+        assert!(SURFACE.get().is_none());
+        refresh(Some(host));
+        assert!(SURFACE.get().is_none());
+        shutdown();
+        shutdown();
+        unsafe { DestroyWindow(host).unwrap() };
+    }
+
+    #[test]
+    fn replacement_host_restores_unclipped_surface_and_survives_strip_shutdown() {
+        STATE.set(Some(new_state(10, None).unwrap()));
+        let narrow = create_surface(32, 800).unwrap();
+        let replacement = create_surface(640, 800).unwrap();
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            relocate_and_paint(state, Some(narrow), false);
+            assert_eq!(state.surface_size.0, 32);
+            relocate_and_paint(state, Some(replacement), false);
+            let hwnd = SURFACE.get().unwrap();
+            assert_eq!(unsafe { GetAncestor(hwnd, GA_PARENT) }, replacement);
+            assert_eq!(state.surface_size.0, state.width);
+            unsafe { DestroyWindow(narrow).unwrap() };
+            assert_eq!(SURFACE.get(), Some(hwnd));
+        });
+        shutdown();
+        assert!(SURFACE.get().is_none());
+        unsafe { DestroyWindow(replacement).unwrap() };
     }
 
     #[test]

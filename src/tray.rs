@@ -1,8 +1,7 @@
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,31 +56,59 @@ pub enum TrayCommand {
     Optimize,
     LowMemory,
     MenuAction(String),
-    SetSpinFrame { quarters: u32, generation: u32 },
-    OptimizeFinished { auto_cleanup_at: Option<Instant> },
+    SetSpinFrame {
+        quarters: u32,
+        generation: u32,
+    },
+    OptimizeFinished {
+        source: Option<crate::auto_cleanup::AutoCleanupSource>,
+        succeeded: bool,
+        at: Instant,
+    },
     Quit,
 }
 
-/// 向主循环投递命令；`send` 会唤醒 `MsgWaitForMultipleObjects`。
+struct Inbox {
+    wake: crate::win32::handle::OwnedWin32Handle,
+    latest: Mutex<Option<CpuNetworkSnapshot>>,
+}
+
+impl Inbox {
+    fn take_metrics(&self) -> Option<CpuNetworkSnapshot> {
+        self.latest.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
+}
+
+/// 控制命令按序排队；采样只占一个槽位，不等待 UI 消费上一帧。
 #[derive(Clone)]
 pub struct CommandTx {
     tx: Sender<TrayCommand>,
-    wake: Arc<crate::win32::handle::OwnedWin32Handle>,
+    inbox: Weak<Inbox>,
 }
 
 impl CommandTx {
     pub fn send(&self, command: TrayCommand) -> Result<(), mpsc::SendError<TrayCommand>> {
-        let result = self.tx.send(command);
-        unsafe {
-            let _ = windows::Win32::System::Threading::SetEvent(self.wake.raw());
+        let Some(inbox) = self.inbox.upgrade() else {
+            return Err(mpsc::SendError(command));
+        };
+        if let TrayCommand::Metrics(sample) = command {
+            let mut latest = inbox.latest.lock().unwrap_or_else(|p| p.into_inner());
+            if latest.replace(sample).is_some() {
+                return Ok(());
+            }
+        } else {
+            self.tx.send(command)?;
         }
-        result
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetEvent(inbox.wake.raw());
+        }
+        Ok(())
     }
 }
 
 pub struct CommandRx {
     rx: Receiver<TrayCommand>,
-    wake: Arc<crate::win32::handle::OwnedWin32Handle>,
+    inbox: Arc<Inbox>,
 }
 
 /// 创建命令通道与主循环唤醒事件（auto-reset）。
@@ -90,13 +117,16 @@ pub fn command_channel() -> anyhow::Result<(CommandTx, CommandRx)> {
 
     let (tx, rx) = mpsc::channel();
     let handle = unsafe { CreateEventW(None, false, false, None) }?;
-    let wake = Arc::new(unsafe { crate::win32::handle::OwnedWin32Handle::from_raw(handle) });
+    let inbox = Arc::new(Inbox {
+        wake: unsafe { crate::win32::handle::OwnedWin32Handle::from_raw(handle) },
+        latest: Mutex::new(None),
+    });
     Ok((
         CommandTx {
             tx,
-            wake: Arc::clone(&wake),
+            inbox: Arc::downgrade(&inbox),
         },
-        CommandRx { rx, wake },
+        CommandRx { rx, inbox },
     ))
 }
 
@@ -572,25 +602,24 @@ where
         PeekMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT,
     };
 
-    let handles = [commands.wake.raw()];
+    let handles = [commands.inbox.wake.raw()];
     let next_deadline = || fallback_interval.map(|period| Instant::now() + period);
     let mut deadline = next_deadline();
 
     loop {
-        // 菜单模态期间 metrics 会堆积；合并 RefreshTooltip，松手后只刷一次。
         let mut refresh = None;
         while let Ok(command) = commands.rx.try_recv() {
             match command {
-                TrayCommand::RefreshTooltip => {
-                    refresh.get_or_insert(command);
-                }
-                TrayCommand::Metrics(_) => refresh = Some(command),
+                TrayCommand::RefreshTooltip => refresh = Some(command),
                 TrayCommand::Quit => {
                     on_command(command);
                     return;
                 }
                 other => on_command(other),
             }
+        }
+        if let Some(sample) = commands.inbox.take_metrics() {
+            refresh = Some(TrayCommand::Metrics(sample));
         }
         // 其他消息不能推迟采样。菜单关闭后只补一次，不追赶错过的帧。
         if deadline.is_some_and(|at| Instant::now() >= at) {
@@ -627,6 +656,44 @@ where
 mod tests {
     use super::*;
     use crate::locale::with_locale;
+
+    #[test]
+    fn paused_consumer_gets_latest_sample_without_delaying_control_commands() {
+        let (tx, commands) = command_channel().unwrap();
+        for i in 0..1_000 {
+            tx.send(TrayCommand::Metrics(CpuNetworkSnapshot {
+                download_bps: Some(i as f64),
+                ..CpuNetworkSnapshot::unavailable()
+            }))
+            .unwrap();
+            match i {
+                1 => tx.send(TrayCommand::Optimize).unwrap(),
+                500 => tx
+                    .send(TrayCommand::MenuAction("threshold_90".into()))
+                    .unwrap(),
+                _ => {}
+            }
+        }
+        assert!(matches!(commands.rx.try_recv(), Ok(TrayCommand::Optimize)));
+        assert!(
+            matches!(commands.rx.try_recv(), Ok(TrayCommand::MenuAction(action)) if action == "threshold_90")
+        );
+        assert!(matches!(
+            commands.rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            commands.inbox.take_metrics().unwrap().download_bps,
+            Some(999.0)
+        );
+        assert!(commands.inbox.take_metrics().is_none());
+        drop(commands);
+        assert!(
+            tx.send(TrayCommand::Metrics(CpuNetworkSnapshot::unavailable()))
+                .is_err()
+        );
+        assert!(tx.send(TrayCommand::Quit).is_err());
+    }
 
     #[test]
     fn occupied_hotkey_stays_unchecked_on_startup_and_on_menu_retry() {

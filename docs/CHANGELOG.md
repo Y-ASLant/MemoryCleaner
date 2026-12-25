@@ -9,7 +9,10 @@
 ### 修复
 
 - 保留运行期间手改的配置；配置解析失败时不再用默认值覆盖原文件。
-- 自动清理全部失败时不进入冷却。修改阈值后重新计数，不重复触发同一次低内存通知。
+- 自动清理全部失败时，重试间隔从 30 秒逐步延长至 10 分钟，不影响手动清理。修改阈值后重新计数，不重复触发同一次低内存通知。
+- 自启任务不再受运行时长和电池供电限制，已启用的旧任务自动更新。
+- 资源管理器重启后自动恢复任务栏指标条；菜单关闭后只显示最新采样，休眠恢复后重新计算 CPU 与网速。
+- 低内存监控意外停止或 CPU、网速采样初始化失败时自动重试。日志超过 2 MiB 后保留最近约 1.5 MiB。
 - 热键注册失败时托盘不再显示已启用；指标线程启动失败时仍定时刷新。
 - 修复裁剪含中文的日志、读取超长 `APPDATA` 路径时可能发生的崩溃。
 
@@ -51,7 +54,10 @@
 ### Fixed
 
 - Preserve manual settings edits while running and keep malformed configuration files intact.
-- Skip cooldown when all automatic cleanup steps fail. Changing the threshold resets consecutive readings without retriggering the same low-memory notification.
+- Back off failed automatic cleanups from 30 seconds to 10 minutes without blocking manual cleanup. Changing the threshold resets consecutive readings without retriggering the same low-memory notification.
+- Remove runtime and battery restrictions from new and existing enabled logon tasks.
+- Restore the metrics strip after Explorer restarts, keep only the latest sample while menus are open, and reset CPU and network baselines after sleep.
+- Retry failed low-memory monitoring and CPU or network initialization. Trim logs over 2 MiB to about 1.5 MiB.
 - Leave unavailable hotkeys unchecked and keep refreshing metrics if the sampling thread fails to start.
 - Prevent crashes when trimming multibyte log entries or reading a long `APPDATA` path.
 

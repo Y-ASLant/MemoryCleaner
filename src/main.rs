@@ -38,6 +38,9 @@ fn main() {
 
     let settings = Settings::load();
     locale::apply(&settings);
+    if let Err(error) = win32::startup::migrate_existing() {
+        log_msg(&format!("[startup] task migration failed: {error:#}"));
+    }
 
     if let Err(e) = win32::notification::init() {
         log_msg(&format!("[notification] init failed: {e:#}"));
@@ -51,10 +54,11 @@ fn main() {
         return;
     }
 
-    if let Err(e) = win32::taskbar_window::install(settings.taskbar_font_point_size) {
+    if let Err(e) = win32::taskbar_window::install(
+        settings.taskbar_font_point_size,
+        settings.show_taskbar_window,
+    ) {
         log_msg(&format!("[taskbar-window] install failed: {e:#}"));
-    } else {
-        win32::taskbar_window::set_enabled(settings.show_taskbar_window);
     }
 
     let (runtime, fallback_interval) = Runtime::start(settings, command_tx);

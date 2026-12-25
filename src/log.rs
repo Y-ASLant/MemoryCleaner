@@ -19,6 +19,7 @@ static LOG_STATE: Mutex<LogState> = Mutex::new(LogState { last_purge: 0 });
 pub const LOG_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 /// 单个 `App.log` 文件字节上限；超出后保留尾部新内容。
 pub const MAX_LOG_FILE_BYTES: usize = 2 * 1024 * 1024;
+const TRIM_TARGET_BYTES: usize = MAX_LOG_FILE_BYTES * 3 / 4;
 const LOG_PURGE_INTERVAL_SECS: u64 = 60 * 60;
 const MAX_UNTIMESTAMPED_LOG_LINES: usize = 256;
 const MAX_UNTIMESTAMPED_LOG_BYTES: usize = 64 * 1024;
@@ -121,10 +122,10 @@ fn retained_log_content(content: &str, now: u64) -> Option<String> {
         }
     }
 
-    let sized = trim_to_max_bytes(&kept, MAX_LOG_FILE_BYTES);
-    if sized.len() != kept.len() {
+    if kept.len() > MAX_LOG_FILE_BYTES {
+        let discarded = kept.len() - trim_to_max_bytes(&kept, TRIM_TARGET_BYTES).len();
+        kept.drain(..discarded);
         changed = true;
-        kept = sized.to_owned();
     }
 
     changed.then_some(kept)
@@ -170,7 +171,7 @@ fn enforce_size_limit(path: &Path) -> io::Result<()> {
     }
 
     let content = std::fs::read_to_string(path)?;
-    let kept = trim_to_max_bytes(&content, MAX_LOG_FILE_BYTES);
+    let kept = trim_to_max_bytes(&content, TRIM_TARGET_BYTES);
     if kept.len() == content.len() {
         return Ok(());
     }
@@ -288,6 +289,34 @@ mod tests {
         assert_eq!(trim_to_max_bytes(content, content.len()), content);
         assert_eq!(trim_to_max_bytes(content, 10), "bbbb\ncccc\n");
         assert_eq!(trim_to_max_bytes(content, 5), "cccc\n");
+    }
+
+    #[test]
+    fn oversized_logs_keep_newest_complete_lines_and_leave_write_headroom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("App.log");
+        let mut log = "[1.000] ".to_owned();
+        log.push_str(&"a".repeat(MAX_LOG_FILE_BYTES - log.len() - 1));
+        log.push('\n');
+        std::fs::write(&path, &log).unwrap();
+        enforce_size_limit(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            MAX_LOG_FILE_BYTES as u64
+        );
+
+        let newest = "[2.000] 完成\n".repeat(TRIM_TARGET_BYTES / "[2.000] 完成\n".len());
+        log.push_str(&newest);
+        append_log_line(&path, newest.as_bytes()).unwrap();
+        enforce_size_limit(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newest);
+        assert_eq!(retained_log_content(&log, 2).unwrap(), newest);
+        append_log_line(&path, b"next\n").unwrap();
+        enforce_size_limit(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(path).unwrap().len(),
+            (newest.len() + 5) as u64
+        );
     }
 
     #[test]

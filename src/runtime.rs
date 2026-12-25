@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use rust_i18n::t;
 
 use crate::auto_cleanup::{
-    AUTO_CLEANUP_POLL_INTERVAL, AutoCleanupSource, threshold_cooldown_elapsed,
-    threshold_trigger_due,
+    AUTO_CLEANUP_POLL_INTERVAL, AutoCleanupSource, CleanupTiming, threshold_trigger_due,
 };
 use crate::locale;
 use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
@@ -21,6 +20,7 @@ use crate::tray::{self, CommandTx, TrayCommand};
 use crate::win32;
 
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
+const MONITOR_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct Runtime {
     settings: Settings,
@@ -31,9 +31,11 @@ pub struct Runtime {
     system_working_set: Option<SystemWorkingSet>,
     cpu_network: CpuNetworkSnapshot,
     is_optimizing: bool,
-    last_auto_cleanup: Option<Instant>,
+    cleanup_timing: CleanupTiming,
     above_threshold_ticks: u32,
     low_memory_monitor: Option<win32::memory_notification::MemoryNotificationMonitor>,
+    monitor_retry_at: Option<Instant>,
+    low_memory_pending: bool,
     stop_background: Arc<AtomicBool>,
 }
 
@@ -50,9 +52,11 @@ impl Runtime {
             system_working_set: None,
             cpu_network: CpuNetworkSnapshot::unavailable(),
             is_optimizing: false,
-            last_auto_cleanup: None,
+            cleanup_timing: CleanupTiming::default(),
             above_threshold_ticks: 0,
             low_memory_monitor: None,
+            monitor_retry_at: None,
+            low_memory_pending: false,
             stop_background: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -70,7 +74,7 @@ impl Runtime {
             // 注册失败只影响本次运行，保留用户下次启动重试的偏好。
             app.settings.cleanup_hotkey_enabled = false;
         }
-        app.sync_low_memory_monitor();
+        app.sync_low_memory_monitor(Instant::now());
         app.sync_tray();
 
         let runtime = Arc::new(Mutex::new(app));
@@ -98,8 +102,12 @@ impl Runtime {
                 quarters,
                 generation,
             } => tray::apply_spin_frame(quarters, generation),
-            TrayCommand::OptimizeFinished { auto_cleanup_at } => {
-                lock(runtime).on_optimize_finished(auto_cleanup_at);
+            TrayCommand::OptimizeFinished {
+                source,
+                succeeded,
+                at,
+            } => {
+                lock(runtime).on_optimize_finished(source, succeeded, at);
             }
             other => lock(runtime).dispatch(other),
         }
@@ -112,11 +120,16 @@ impl Runtime {
                 if let TrayCommand::Metrics(sample) = command {
                     self.cpu_network = sample;
                 }
+                self.sync_low_memory_monitor(Instant::now());
+                if self.low_memory_pending {
+                    self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
+                }
                 self.refresh_stats();
                 self.sync_tray_tooltip();
                 self.sync_taskbar_window();
             }
             TrayCommand::LowMemory => {
+                self.low_memory_pending = true;
                 self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
             }
             TrayCommand::MenuAction(action) => self.handle_menu_action(&action),
@@ -141,7 +154,7 @@ impl Runtime {
                 let next = !self.settings.auto_cleanup_enabled;
                 self.settings.update(|s| s.auto_cleanup_enabled = next);
                 self.above_threshold_ticks = 0;
-                self.sync_low_memory_monitor();
+                self.sync_low_memory_monitor(Instant::now());
             }
             "notifications" => {
                 let next = !self.settings.show_optimization_notifications;
@@ -211,7 +224,7 @@ impl Runtime {
                 s.auto_cleanup_enabled = true;
             }
         });
-        self.sync_low_memory_monitor();
+        self.sync_low_memory_monitor(Instant::now());
     }
 
     fn set_language(&mut self, language: &str) {
@@ -237,15 +250,24 @@ impl Runtime {
         true
     }
 
-    fn sync_low_memory_monitor(&mut self) {
-        if !self.settings.auto_cleanup_enabled {
+    fn sync_low_memory_monitor(&mut self, now: Instant) {
+        if !self.settings.auto_cleanup_enabled || self.stop_background.load(Ordering::Relaxed) {
             self.low_memory_monitor.take();
+            self.monitor_retry_at = None;
+            self.low_memory_pending = false;
             return;
         }
-        // 重建会丢失等待高内存通知的状态，导致同一次低内存压力重复清理。
-        if self.low_memory_monitor.is_some() {
+        // 不重启健康的监视器，否则会丢失等待高内存通知的状态。
+        if self
+            .low_memory_monitor
+            .as_ref()
+            .is_some_and(|monitor| !monitor.is_finished())
+            || self.monitor_retry_at.is_some_and(|at| now < at)
+        {
             return;
         }
+        self.low_memory_monitor.take();
+        self.monitor_retry_at = Some(now + MONITOR_RETRY_INTERVAL);
         match win32::memory_notification::MemoryNotificationMonitor::start(self.command_tx.clone())
         {
             Ok(monitor) => self.low_memory_monitor = Some(monitor),
@@ -307,8 +329,18 @@ impl Runtime {
     }
 
     fn run_optimize(&mut self, source: Option<AutoCleanupSource>) {
-        if self.is_optimizing {
+        if self.is_optimizing || !self.cleanup_timing.allows(source, Instant::now()) {
             return;
+        }
+        if source == Some(AutoCleanupSource::LowMemoryNotification) {
+            self.low_memory_pending = false;
+            if !self
+                .low_memory_monitor
+                .as_ref()
+                .is_some_and(|monitor| monitor.is_low())
+            {
+                return;
+            }
         }
         let areas = self.settings.memory_areas();
         if let Some(source) = source {
@@ -399,6 +431,7 @@ impl Runtime {
         if let Err(error) =
             check_worker_start(&mut self.is_optimizing, worker.map(drop), tray::stop_spin)
         {
+            self.record_cleanup_result(source, false, Instant::now());
             crate::log_msg(&format!("[optimize] worker start failed: {error}"));
             if notify {
                 show_notification(
@@ -409,12 +442,34 @@ impl Runtime {
         }
     }
 
-    fn on_optimize_finished(&mut self, auto_cleanup_at: Option<Instant>) {
-        self.is_optimizing = false;
-        if let Some(at) = auto_cleanup_at {
-            self.last_auto_cleanup = Some(at);
-            self.above_threshold_ticks = 0;
+    fn record_cleanup_result(
+        &mut self,
+        source: Option<AutoCleanupSource>,
+        succeeded: bool,
+        at: Instant,
+    ) {
+        self.cleanup_timing.record(source, succeeded, at);
+        if succeeded {
+            self.low_memory_pending = false;
+            if source.is_some() {
+                self.above_threshold_ticks = 0;
+            }
+        } else if source == Some(AutoCleanupSource::LowMemoryNotification)
+            && self.settings.auto_cleanup_enabled
+        {
+            // 低内存监视器正在等压力解除，不能依赖它为本次失败再次发信号。
+            self.low_memory_pending = true;
         }
+    }
+
+    fn on_optimize_finished(
+        &mut self,
+        source: Option<AutoCleanupSource>,
+        succeeded: bool,
+        at: Instant,
+    ) {
+        self.is_optimizing = false;
+        self.record_cleanup_result(source, succeeded, at);
         self.refresh_stats();
         self.sync_tray_tooltip();
         self.sync_taskbar_window();
@@ -448,7 +503,8 @@ impl Runtime {
         self.above_threshold_ticks = self.above_threshold_ticks.saturating_add(1);
         threshold_trigger_due(
             self.above_threshold_ticks,
-            threshold_cooldown_elapsed(self.last_auto_cleanup.map(|t| t.elapsed())),
+            self.cleanup_timing
+                .allows(Some(AutoCleanupSource::Threshold), Instant::now()),
         )
     }
 }
@@ -507,7 +563,9 @@ fn open_config_dir() {
 fn cleanup_finished(source: Option<AutoCleanupSource>, completed: usize) -> TrayCommand {
     // 部分成功也要冷却，避免在短时间内重做已经成功的清理步骤。
     TrayCommand::OptimizeFinished {
-        auto_cleanup_at: (source.is_some() && completed > 0).then(Instant::now),
+        source,
+        succeeded: completed > 0,
+        at: Instant::now(),
     }
 }
 
@@ -621,13 +679,23 @@ mod tests {
     }
 
     #[test]
-    fn only_successful_automatic_steps_start_threshold_cooldown() {
-        for (source, completed, due) in [
-            (Some(AutoCleanupSource::Threshold), 0, true),
-            (Some(AutoCleanupSource::LowMemoryNotification), 0, true),
-            (None, 1, true),
-            (Some(AutoCleanupSource::Threshold), 1, false),
-            (Some(AutoCleanupSource::LowMemoryNotification), 1, false),
+    fn automatic_failures_use_short_backoff_instead_of_success_cooldown() {
+        for (source, completed, due, due_after_retry) in [
+            (Some(AutoCleanupSource::Threshold), 0, false, true),
+            (
+                Some(AutoCleanupSource::LowMemoryNotification),
+                0,
+                false,
+                true,
+            ),
+            (None, 1, true, true),
+            (Some(AutoCleanupSource::Threshold), 1, false, false),
+            (
+                Some(AutoCleanupSource::LowMemoryNotification),
+                1,
+                false,
+                false,
+            ),
         ] {
             let (tx, _rx) = tray::command_channel().unwrap();
             let settings = Settings {
@@ -643,7 +711,38 @@ mod tests {
                 due,
                 "{source:?}, {completed} completed"
             );
+            assert_eq!(
+                app.cleanup_timing.allows(
+                    Some(AutoCleanupSource::Threshold),
+                    Instant::now() + Duration::from_secs(30)
+                ),
+                due_after_retry
+            );
+            assert_eq!(
+                app.low_memory_pending,
+                source == Some(AutoCleanupSource::LowMemoryNotification) && completed == 0
+            );
         }
+    }
+
+    #[test]
+    fn stopped_monitor_recovers_at_most_once_per_retry_interval() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(Settings::default(), tx);
+        let now = Instant::now();
+        app.sync_low_memory_monitor(now);
+        let monitor = app.low_memory_monitor.as_mut().unwrap();
+        let first = monitor.worker_id();
+        monitor.stop();
+        app.sync_low_memory_monitor(now + Duration::from_secs(29));
+        assert!(app.low_memory_monitor.as_ref().unwrap().is_finished());
+        app.sync_low_memory_monitor(now + Duration::from_secs(30));
+        let recovered = app.low_memory_monitor.as_ref().unwrap();
+        assert_ne!(recovered.worker_id(), first);
+        assert!(!recovered.is_finished());
+        app.shutdown();
+        app.sync_low_memory_monitor(now + Duration::from_secs(90));
+        assert!(app.low_memory_monitor.is_none());
     }
 
     #[test]
@@ -657,7 +756,10 @@ mod tests {
             tray::run_loop(rx, interval, |command| {
                 if let TrayCommand::RefreshTooltip = command {
                     app.dispatch(command);
-                    samples.send((app.physical.total, app.cpu_network)).unwrap();
+                    let connected = app.metrics_sampler.as_ref().unwrap().has_active_network();
+                    samples
+                        .send((app.physical.total, app.cpu_network, connected))
+                        .unwrap();
                 }
             });
         });
@@ -666,8 +768,10 @@ mod tests {
         tx.send(TrayCommand::Quit).unwrap();
         pump.join().unwrap();
         for reading in [first, second] {
-            let (total, metrics) = reading.expect("periodic sample without user input");
-            assert!(total > 0 && metrics.download_bps.is_some());
+            let (total, metrics, connected) = reading.expect("periodic sample without user input");
+            assert!(total > 0 && metrics.cpu_percent.is_some_and(f32::is_finite));
+            assert_eq!(metrics.download_bps.is_some(), connected);
+            assert_eq!(metrics.upload_bps.is_some(), connected);
         }
     }
 

@@ -1,30 +1,29 @@
 //! 通过任务计划程序的登录任务（最高权限）实现开机自启。
 //!
 //! `HKCU\...\Run` 无法提权，每次登录都会触发 UAC
-//!（或以无特权降级启动）。因此自启注册为带 `/RL HIGHEST` 的计划任务，
+//!（或以无特权降级启动）。因此自启注册为使用最高权限的计划任务，
 //! 无需提示即可提权启动。仍会删除旧版 Run 项，便于从旧版本迁移。
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_TIMEOUT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, VARIANT_FALSE};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, RegDeleteValueW,
 };
-use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
-use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+use windows::Win32::System::TaskScheduler::{
+    IExecAction, ITaskDefinition, ITaskFolder, ITaskService, ITaskSettings, TASK_ACTION_EXEC,
+    TASK_CREATE_OR_UPDATE, TASK_DONT_ADD_PRINCIPAL_ACE, TASK_IGNORE_REGISTRATION_TRIGGERS,
+    TASK_LOGON_INTERACTIVE_TOKEN, TASK_LOGON_TYPE, TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON,
+    TASK_UPDATE, TaskScheduler,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::core::{BSTR, Error, HRESULT, PCWSTR, PWSTR};
+use windows::core::{BSTR, Error, HRESULT, Interface, PCWSTR};
 
 use super::wide_null;
 use crate::version::PROCESS_BASE_NAME;
 use crate::win32::com::ComApartment;
 use crate::win32::elevation::ELEVATED_ARG;
-use crate::win32::handle::{OwnedRegistryKey, OwnedWin32Handle};
+use crate::win32::handle::OwnedRegistryKey;
 
 /// 静默登录自启的注册表/CLI 标志（仅托盘，无主窗口）。
 pub const STARTUP_ARG: &str = "--startup";
@@ -48,140 +47,132 @@ const TASK_NAME: &str = "MemoryCleanerLite_Autostart";
 /// 旧版自启位置（`HKCU\...\Run`），同步时删除以完成迁移。
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
-/// 任务操作命令行：带引号的 exe 路径加上启动标志。
-fn task_trigger_value() -> Result<String> {
-    let exe = std::env::current_exe().context("current_exe unavailable")?;
-    Ok(format!("\"{}\" {STARTUP_ARG}", exe.display()))
-}
-
-fn schtasks_create_arguments() -> Result<String> {
-    // 内层引号经 CommandLineToArgvW 保留为 `\"`，含空格路径
-    // 作为单个 /TR 值交给 schtasks。
-    Ok(format!(
-        "/Create /F /SC ONLOGON /RL HIGHEST /TN \"{TASK_NAME}\" /TR \"{}\"",
-        task_trigger_value()?.replace('"', "\\\"")
-    ))
-}
-
-const SCHTASKS_TIMEOUT_MS: u32 = 10_000;
-
-/// 仅等待本进程拥有的子进程；超时则请求终止。
-fn wait_for_process(process: &OwnedWin32Handle, timeout_ms: u32) -> Result<i32> {
-    let wait = unsafe { WaitForSingleObject(process.raw(), timeout_ms) };
-    if wait == WAIT_TIMEOUT {
-        let termination = unsafe { TerminateProcess(process.raw(), ERROR_TIMEOUT.0) };
-        let error = anyhow::Error::new(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("process timed out after {timeout_ms} ms"),
-        ));
-        // 终止为异步；切勿再用一次等待去延长截止时间。
-        return Err(match termination {
-            Ok(()) => error,
-            Err(termination_error) => {
-                error.context(format!("TerminateProcess failed: {termination_error}"))
-            }
-        });
-    }
-    if wait == WAIT_FAILED {
-        return Err(Error::from_thread()).context("WaitForSingleObject failed");
-    }
-    if wait != WAIT_OBJECT_0 {
-        anyhow::bail!("process wait returned {wait:?}");
-    }
-
-    let mut exit_code: u32 = 0;
-    unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) }.context("GetExitCodeProcess")?;
-    Ok(exit_code as i32)
-}
-
-/// 在无控制台环境下运行 `schtasks` 并返回其退出码。
-fn run_schtasks(arguments: &str) -> Result<i32> {
-    let mut command_line = wide_null(&format!("schtasks {arguments}"));
-    let startup_info = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut process_info = PROCESS_INFORMATION::default();
-
-    unsafe {
-        CreateProcessW(
-            None,
-            Some(PWSTR(command_line.as_mut_ptr())),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW,
-            None,
-            None,
-            &startup_info,
-            &mut process_info,
-        )
-        .context("CreateProcessW (schtasks) failed")?;
-
-        let process = OwnedWin32Handle::from_raw(process_info.hProcess);
-        let _thread = OwnedWin32Handle::from_raw(process_info.hThread);
-        wait_for_process(&process, SCHTASKS_TIMEOUT_MS).context("schtasks failed")
-    }
-}
-
-/// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)，由 `ITaskFolder::GetTask` 返回。
 const TASK_NOT_FOUND_HRESULT: HRESULT = HRESULT(0x8007_0002_u32 as i32);
 
 fn is_task_not_found(code: HRESULT) -> bool {
     code == TASK_NOT_FOUND_HRESULT
 }
 
-fn task_exists() -> Result<bool> {
-    ComApartment::run(|| {
-        let service: ITaskService =
-            unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
-                .context("CoCreateInstance(TaskScheduler) failed")?;
-        let empty = VARIANT::default();
-        let folder = unsafe {
-            service
-                .Connect(&empty, &empty, &empty, &empty)
-                .context("ITaskService::Connect failed")?;
-            service
-                .GetFolder(&BSTR::from("\\"))
-                .context("ITaskService::GetFolder failed")?
-        };
+fn connect() -> Result<ITaskService> {
+    let service: ITaskService =
+        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+            .context("CoCreateInstance(TaskScheduler) failed")?;
+    let empty = VARIANT::default();
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }
+        .context("ITaskService::Connect failed")?;
+    Ok(service)
+}
 
-        match unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) } {
-            Ok(_) => Ok(true),
-            Err(error) if is_task_not_found(error.code()) => Ok(false),
-            Err(error) => Err(error).context("ITaskFolder::GetTask failed"),
+fn apply_resident_policy(settings: &ITaskSettings) -> Result<()> {
+    unsafe {
+        settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+        settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+        settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+    }
+    Ok(())
+}
+
+fn migrate_policy(settings: &ITaskSettings) -> Result<bool> {
+    let mut enabled = VARIANT_FALSE;
+    let mut limit = BSTR::default();
+    let mut stop = VARIANT_FALSE;
+    let mut disallow = VARIANT_FALSE;
+    unsafe {
+        settings.Enabled(&mut enabled)?;
+        if enabled == VARIANT_FALSE {
+            return Ok(false);
         }
+        settings.ExecutionTimeLimit(&mut limit)?;
+        settings.StopIfGoingOnBatteries(&mut stop)?;
+        settings.DisallowStartIfOnBatteries(&mut disallow)?;
+    }
+    if limit == "PT0S" && stop == VARIANT_FALSE && disallow == VARIANT_FALSE {
+        return Ok(false);
+    }
+    apply_resident_policy(settings)?;
+    Ok(true)
+}
+
+fn startup_definition(service: &ITaskService, exe: &str) -> Result<ITaskDefinition> {
+    unsafe {
+        let definition = service.NewTask(0)?;
+        let principal = definition.Principal()?;
+        principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
+        principal.SetRunLevel(TASK_RUNLEVEL_HIGHEST)?;
+        definition.Triggers()?.Create(TASK_TRIGGER_LOGON)?;
+        let action: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
+        // 路径与参数是独立字段；含空格的路径也不加引号。
+        action.SetPath(&BSTR::from(exe))?;
+        action.SetArguments(&BSTR::from(STARTUP_ARG))?;
+        apply_resident_policy(&definition.Settings()?)?;
+        Ok(definition)
+    }
+}
+
+fn register(folder: &ITaskFolder, definition: &ITaskDefinition, flags: i32) -> Result<()> {
+    // 空凭据沿用定义中的主体；迁移时不以当前用户替换原登录身份。
+    let empty = VARIANT::default();
+    let mut logon = TASK_LOGON_TYPE::default();
+    unsafe {
+        definition.Principal()?.LogonType(&mut logon)?;
+        folder
+            .RegisterTaskDefinition(
+                &BSTR::from(TASK_NAME),
+                definition,
+                flags,
+                &empty,
+                &empty,
+                logon,
+                &empty,
+            )
+            .context("ITaskFolder::RegisterTaskDefinition failed")?;
+    }
+    Ok(())
+}
+
+/// 只更新已有且启用的任务，不因应用启动而恢复用户删除或禁用的任务。
+pub fn migrate_existing() -> Result<()> {
+    ComApartment::run(|| {
+        let service = connect()?;
+        let folder = unsafe { service.GetFolder(&BSTR::from("\\")) }?;
+        let task = match unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) } {
+            Ok(task) => task,
+            Err(error) if is_task_not_found(error.code()) => return Ok(()),
+            Err(error) => return Err(error).context("ITaskFolder::GetTask failed"),
+        };
+        let definition = unsafe { task.Definition() }?;
+        let settings = unsafe { definition.Settings() }?;
+        // 定义是快照；提交前再确认已注册的任务仍启用。
+        if migrate_policy(&settings)? && unsafe { task.Enabled()? } != VARIANT_FALSE {
+            // UPDATE 不会重新创建已删除的任务，也不应触发注册触发器或修改主体 ACL。
+            register(
+                &folder,
+                &definition,
+                TASK_UPDATE.0 | TASK_IGNORE_REGISTRATION_TRIGGERS.0 | TASK_DONT_ADD_PRINCIPAL_ACE.0,
+            )?;
+        }
+        Ok(())
     })
 }
 
-fn ensure_task() -> Result<()> {
-    let exit_code = run_schtasks(&schtasks_create_arguments()?)?;
-    if exit_code != 0 {
-        anyhow::bail!("schtasks create failed with exit code {exit_code}");
-    }
-    Ok(())
-}
-
-fn delete_task() -> Result<()> {
-    if !task_exists()? {
-        return Ok(());
-    }
-    let exit_code = run_schtasks(&format!("/Delete /F /TN \"{TASK_NAME}\""))?;
-    if exit_code != 0 {
-        anyhow::bail!("schtasks delete failed with exit code {exit_code}");
-    }
-    Ok(())
-}
-
 pub fn set_enabled(enabled: bool) -> Result<()> {
-    if enabled {
-        ensure_task()?;
-        // 迁移并清除残留的旧版 Run 项。
-        delete_value_best_effort();
-    } else {
-        delete_task()?;
-        delete_value_best_effort();
-    }
+    ComApartment::run(|| {
+        let service = connect()?;
+        let folder = unsafe { service.GetFolder(&BSTR::from("\\")) }?;
+        if enabled {
+            let exe = std::env::current_exe().context("current_exe unavailable")?;
+            let definition =
+                startup_definition(&service, exe.to_str().context("invalid executable path")?)?;
+            register(&folder, &definition, TASK_CREATE_OR_UPDATE.0)
+        } else {
+            match unsafe { folder.DeleteTask(&BSTR::from(TASK_NAME), 0) } {
+                Ok(()) => Ok(()),
+                Err(error) if is_task_not_found(error.code()) => Ok(()),
+                Err(error) => Err(error).context("ITaskFolder::DeleteTask failed"),
+            }
+        }
+    })?;
+    delete_value_best_effort();
     Ok(())
 }
 
@@ -228,89 +219,71 @@ fn delete_value_best_effort() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Threading::{CREATE_SUSPENDED, PROCESS_CREATION_FLAGS};
+    use windows::Win32::Foundation::VARIANT_TRUE;
+    use windows::Win32::System::TaskScheduler::{TASK_RUNLEVEL_TYPE, TASK_TRIGGER_TYPE2};
 
-    fn disposable_child(flags: PROCESS_CREATION_FLAGS) -> OwnedWin32Handle {
-        let executable = std::env::var("ComSpec").expect("ComSpec");
-        let application = wide_null(&executable);
-        let mut command_line = wide_null(&format!("\"{executable}\" /D /C exit /B 37"));
-        let startup_info = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
-        let mut process_info = PROCESS_INFORMATION::default();
+    fn assert_resident(settings: &ITaskSettings) -> Result<()> {
+        let mut limit = BSTR::default();
+        let mut stop = VARIANT_TRUE;
+        let mut disallow = VARIANT_TRUE;
         unsafe {
-            CreateProcessW(
-                PCWSTR(application.as_ptr()),
-                Some(PWSTR(command_line.as_mut_ptr())),
-                None,
-                None,
-                false,
-                flags | CREATE_NO_WINDOW,
-                None,
-                None,
-                &startup_info,
-                &mut process_info,
-            )
-            .expect("create disposable cmd child");
-            let _thread = OwnedWin32Handle::from_raw(process_info.hThread);
-            OwnedWin32Handle::from_raw(process_info.hProcess)
+            settings.ExecutionTimeLimit(&mut limit)?;
+            settings.StopIfGoingOnBatteries(&mut stop)?;
+            settings.DisallowStartIfOnBatteries(&mut disallow)?;
         }
+        assert_eq!(limit, "PT0S");
+        assert_eq!(stop, VARIANT_FALSE);
+        assert_eq!(disallow, VARIANT_FALSE);
+        Ok(())
     }
 
     #[test]
-    fn process_wait_preserves_exit_code() {
-        let process = disposable_child(PROCESS_CREATION_FLAGS(0));
-        assert_eq!(wait_for_process(&process, 5_000).expect("child exits"), 37);
+    fn logon_definition_keeps_path_and_arguments_separate() -> Result<()> {
+        ComApartment::run(|| unsafe {
+            let exe = r"C:\Program Files\内存清理\MemoryCleanerLite.exe";
+            let definition = startup_definition(&connect()?, exe)?;
+            let action: IExecAction = definition.Actions()?.get_Item(1)?.cast()?;
+            let mut path = BSTR::default();
+            let mut args = BSTR::default();
+            action.Path(&mut path)?;
+            action.Arguments(&mut args)?;
+            assert_eq!(path, exe);
+            assert_eq!(args, "--startup");
+            let mut trigger = TASK_TRIGGER_TYPE2::default();
+            definition.Triggers()?.get_Item(1)?.Type(&mut trigger)?;
+            assert_eq!(trigger, TASK_TRIGGER_LOGON);
+            let mut level = TASK_RUNLEVEL_TYPE::default();
+            definition.Principal()?.RunLevel(&mut level)?;
+            assert_eq!(level, TASK_RUNLEVEL_HIGHEST);
+            assert_resident(&definition.Settings()?)
+        })
     }
 
     #[test]
-    fn process_wait_times_out_and_terminates_owned_child() {
-        // 挂起的一次性子进程在超时前无法自行退出。
-        let process = disposable_child(CREATE_SUSPENDED);
-        let started = std::time::Instant::now();
-        let result = wait_for_process(&process, 20);
-        let elapsed = started.elapsed();
-        let stopped = unsafe { WaitForSingleObject(process.raw(), 5_000) };
-        if stopped != WAIT_OBJECT_0 {
-            // 若终止失败，避免回归测试本身泄漏子进程。
-            unsafe { TerminateProcess(process.raw(), ERROR_TIMEOUT.0) }
-                .expect("clean up disposable child");
-        }
-        let error = result.expect_err("suspended child must time out");
-        assert_eq!(
-            error
-                .downcast_ref::<std::io::Error>()
-                .expect("timeout error")
-                .kind(),
-            std::io::ErrorKind::TimedOut,
-        );
-        assert!(elapsed < std::time::Duration::from_secs(5));
-        assert_eq!(
-            stopped, WAIT_OBJECT_0,
-            "timeout must request child termination"
-        );
-        let mut exit_code = 0;
-        unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) }.expect("child exit code");
-        assert_eq!(exit_code, ERROR_TIMEOUT.0);
-    }
-
-    #[test]
-    fn task_trigger_value_quotes_exe_and_appends_startup_flag() {
-        let trigger = task_trigger_value().expect("current_exe");
-        let exe = std::env::current_exe().expect("current_exe");
-        assert_eq!(trigger, format!("\"{}\" {STARTUP_ARG}", exe.display()));
-    }
-
-    #[test]
-    fn create_arguments_escape_inner_quotes_for_tr_value() {
-        let arguments = schtasks_create_arguments().expect("arguments");
-        assert!(arguments.contains("/SC ONLOGON"));
-        assert!(arguments.contains("/RL HIGHEST"));
-        assert!(arguments.contains(&format!("/TN \"{TASK_NAME}\"")));
-        // exe 路径须用转义引号包裹，使 /TR 保持为单一值。
-        assert!(arguments.contains("\\\""));
-        assert!(arguments.ends_with(format!("{STARTUP_ARG}\"").as_str()));
+    fn migration_repairs_each_limit_once_and_skips_disabled_tasks() -> Result<()> {
+        ComApartment::run(|| unsafe {
+            let definition = connect()?.NewTask(0)?;
+            let settings = definition.Settings()?;
+            settings.SetEnabled(VARIANT_FALSE)?;
+            settings.SetExecutionTimeLimit(&BSTR::from("PT72H"))?;
+            assert!(!migrate_policy(&settings)?);
+            let mut enabled = VARIANT_TRUE;
+            settings.Enabled(&mut enabled)?;
+            assert_eq!(enabled, VARIANT_FALSE);
+            settings.SetEnabled(VARIANT_TRUE)?;
+            settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+            settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+            assert!(migrate_policy(&settings)?);
+            assert_resident(&settings)?;
+            settings.SetStopIfGoingOnBatteries(VARIANT_TRUE)?;
+            assert!(migrate_policy(&settings)?);
+            assert_resident(&settings)?;
+            settings.SetDisallowStartIfOnBatteries(VARIANT_TRUE)?;
+            assert!(migrate_policy(&settings)?);
+            assert_resident(&settings)?;
+            assert!(!migrate_policy(&settings)?);
+            Ok(())
+        })
     }
 
     #[test]

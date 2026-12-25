@@ -6,7 +6,9 @@ use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Memory::{
     CreateMemoryResourceNotification, HighMemoryResourceNotification, LowMemoryResourceNotification,
 };
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 
 use crate::tray::{CommandTx, TrayCommand};
 use crate::win32::handle::OwnedWin32Handle;
@@ -50,6 +52,7 @@ fn wait_or_stop(notification: &MemoryNotification, stop_event: HANDLE) -> Result
 
 /// 可取消的低内存监视器。drop 时立即唤醒并 join worker。
 pub struct MemoryNotificationMonitor {
+    low: Arc<MemoryNotification>,
     stop_event: Arc<OwnedWin32Handle>,
     worker: Option<JoinHandle<()>>,
 }
@@ -66,44 +69,59 @@ impl MemoryNotificationMonitor {
                 CreateEventW(None, true, false, None).context("CreateEventW(stop) failed")?,
             )
         });
-        let low = MemoryNotification::create_low()?;
+        let low = Arc::new(MemoryNotification::create_low()?);
+        let worker_low = Arc::clone(&low);
         let high = MemoryNotification::create_high()?;
         let worker_stop_event = Arc::clone(&stop_event);
         let worker = thread::Builder::new()
             .name("low-memory-monitor".into())
             .spawn(move || {
-                if let Err(error) = run(command_tx, worker_stop_event.raw(), low, high) {
+                if let Err(error) = run(command_tx, worker_stop_event.raw(), &worker_low, high) {
                     crate::log_msg(&format!("[memory-notification] monitor stopped: {error:#}"));
                 }
             })
             .context("failed to spawn low-memory monitor")?;
 
         Ok(Self {
+            low,
             stop_event,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// 通知是电平信号；延后执行前先排除已解除的内存压力。
+    pub(crate) fn is_low(&self) -> bool {
+        unsafe { WaitForSingleObject(self.low.handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            unsafe {
+                let _ = SetEvent(self.stop_event.raw());
+            }
+            let _ = worker.join();
+        }
     }
 }
 
 impl Drop for MemoryNotificationMonitor {
     fn drop(&mut self) {
-        unsafe {
-            let _ = SetEvent(self.stop_event.raw());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.stop();
     }
 }
 
 fn run(
     command_tx: CommandTx,
     stop_event: HANDLE,
-    low: MemoryNotification,
+    low: &MemoryNotification,
     high: MemoryNotification,
 ) -> Result<()> {
     loop {
-        if wait_or_stop(&low, stop_event)? == WaitOutcome::Stop {
+        if wait_or_stop(low, stop_event)? == WaitOutcome::Stop {
             return Ok(());
         }
         if command_tx.send(TrayCommand::LowMemory).is_err() {
