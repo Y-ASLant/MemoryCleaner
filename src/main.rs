@@ -12,6 +12,38 @@ use memory_cleaner::{
 
 actions!(wmc_gpui, [Quit]);
 
+gpui_kit::assets::icon_assets!(
+    AppIcons,
+    [
+        ALargeSmall,
+        Bell,
+        ChartPie,
+        ChevronDown,
+        ChevronUp,
+        CircleX,
+        Cpu,
+        Globe,
+        HardDrive,
+        Inbox,
+        MemoryStick,
+        Minimize,
+        Play,
+        Settings,
+        Settings2,
+        Star,
+        WindowClose,
+        WindowMinimize,
+        // 复选框、弹窗、加载指示器与菜单内部按路径加载的图标。
+        Check,
+        Minus,
+        Close,
+        Loader,
+        ChevronLeft,
+        ChevronRight,
+        ExternalLink,
+    ]
+);
+
 fn main() {
     // Windows 8 以下直接退出，不做后续工作。
     if !win32::os::is_supported() {
@@ -63,7 +95,7 @@ fn main() {
     .ok();
 
     let app = gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppIcons)
         .with_quit_mode(QuitMode::Explicit);
 
     app.run(move |cx| {
