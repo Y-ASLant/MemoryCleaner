@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use image::RgbaImage;
 use rust_i18n::t;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -175,14 +174,8 @@ pub fn install(command_tx: CommandTx, settings: &Settings) -> anyhow::Result<()>
         Ordering::Relaxed,
     );
 
-    let source = load_icon_source();
-    let frames_rgba = build_icon_frames(&source);
-    let icon_frames = [
-        rgba_to_icon(&frames_rgba[0])?,
-        rgba_to_icon(&frames_rgba[1])?,
-        rgba_to_icon(&frames_rgba[2])?,
-        rgba_to_icon(&frames_rgba[3])?,
-    ];
+    let frame = |id| tray_icon::Icon::from_resource(id, Some((TRAY_ICON_SIZE, TRAY_ICON_SIZE)));
+    let icon_frames = [frame(2)?, frame(3)?, frame(4)?, frame(5)?];
     let items = build_menu_items(settings);
     let menu = build_root_menu(&items);
 
@@ -408,45 +401,6 @@ pub fn sync_tooltip(
             tray.tooltip = Some(tooltip);
         }
     });
-}
-
-fn load_icon_source() -> RgbaImage {
-    const PNG: &[u8] = include_bytes!("../App.png");
-    image::load_from_memory(PNG).expect("App.png").to_rgba8()
-}
-
-fn build_icon_frames(source: &RgbaImage) -> [RgbaImage; 4] {
-    let mut base = image::imageops::resize(
-        source,
-        TRAY_ICON_SIZE,
-        TRAY_ICON_SIZE,
-        image::imageops::FilterType::CatmullRom,
-    );
-    // tray-icon 用 CreateIcon 的 1-bit AND mask：半透明边会变成黑角。
-    harden_icon_alpha(&mut base);
-    let mut r90 = image::imageops::rotate90(&base);
-    let mut r180 = image::imageops::rotate180(&base);
-    let mut r270 = image::imageops::rotate270(&base);
-    harden_icon_alpha(&mut r90);
-    harden_icon_alpha(&mut r180);
-    harden_icon_alpha(&mut r270);
-    [base, r90, r180, r270]
-}
-
-/// 透明/不透明二值化，去掉抗锯齿半透明像素。
-fn harden_icon_alpha(img: &mut RgbaImage) {
-    for pixel in img.pixels_mut() {
-        if pixel.0[3] < 128 {
-            pixel.0 = [0, 0, 0, 0];
-        } else {
-            pixel.0[3] = 255;
-        }
-    }
-}
-
-fn rgba_to_icon(frame: &RgbaImage) -> anyhow::Result<tray_icon::Icon> {
-    let (w, h) = frame.dimensions();
-    Ok(tray_icon::Icon::from_rgba(frame.as_raw().to_vec(), w, h)?)
 }
 
 pub fn apply_spin_frame(quarters: u32, generation: u32) {

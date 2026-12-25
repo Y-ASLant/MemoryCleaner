@@ -63,6 +63,7 @@ const WIDGETS_FALLBACK_WIDTH_96: i32 = 180;
 const THEME_RECHECK: Duration = Duration::from_secs(5);
 /// 固定尺寸时，文字更新不触发 FindWindow/UIA。
 const GEOMETRY_RECHECK: Duration = Duration::from_secs(2);
+// 仅指标条使用：Lilex 2.601 子集保留可打印 ASCII、破折号和上下箭头。
 const FONT_TTF: &[u8] = include_bytes!("../fonts/Lilex-Regular.ttf");
 const FONT_FACE: &str = "Lilex";
 /// 测试用默认磅值（与 settings::TASKBAR_FONT_PT_DEFAULT 一致）。
@@ -647,13 +648,13 @@ fn automation_id_condition(
 
 fn ensure_font_loaded() {
     let _ = FONT_LOADED.get_or_init(|| {
-        let fonts_added = 0u32;
+        let mut fonts_added = 0u32;
         let ok = unsafe {
             let handle = AddFontMemResourceEx(
                 FONT_TTF.as_ptr() as *const _,
                 FONT_TTF.len() as u32,
                 None,
-                &fonts_added,
+                &raw mut fonts_added,
             );
             !handle.is_invalid()
         };

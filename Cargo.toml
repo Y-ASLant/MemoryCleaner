@@ -6,7 +6,7 @@ description = "Memory Cleaner Lite"
 license = "MIT"
 repository = "https://github.com/Y-ASLant/MemoryCleaner"
 
-[package.metadata.winres]
+[package.metadata.winresource]
 OriginalFilename = "MemoryCleanerLite.exe"
 FileDescription = "Memory Cleaner Lite"
 ProductName = "Memory Cleaner Lite"
@@ -34,11 +34,10 @@ anyhow = "1.0.105"
 bitflags = "2.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 tray-icon = { version = "0.29.0", default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }
 rust-i18n = "4.2.4"
-# windows features: only those not already enabled transitively by another listed feature
-windows = { version = "0.101.0", features = [
+windows = { version = "0.101.0", default-features = false, features = [
+    "std",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_Graphics_Gdi",
@@ -76,4 +75,5 @@ codegen-units = 1
 panic = "abort"
 
 [build-dependencies]
-winres = "0.1.12"
+image = { version = "0.25.10", default-features = false, features = ["ico"] }
+winresource = "0.1.34"

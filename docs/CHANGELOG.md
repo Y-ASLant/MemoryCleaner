@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 变更
+
+- 减小单文件程序体积，托盘图标和任务栏字体仍内置，无需安装额外资源。
+
 ### 修复
 
 - 保留运行期间手改的配置；配置解析失败时不再用默认值覆盖原文件。
@@ -50,6 +54,10 @@
 **Memory Cleaner Lite**. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Changed
+
+- Reduced the size of the standalone executable while keeping tray icons and the taskbar font embedded.
 
 ### Fixed
 
