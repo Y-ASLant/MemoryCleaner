@@ -47,7 +47,11 @@ impl SystemWorkingSet {
     }
 
     pub fn percent_of_peak(&self) -> Option<f64> {
-        (self.peak > 0).then(|| self.current as f64 / self.peak as f64 * 100.0)
+        if self.peak > 0 {
+            Some(self.current as f64 / self.peak as f64 * 100.0)
+        } else {
+            None
+        }
     }
 }
 
