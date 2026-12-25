@@ -37,7 +37,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 smol = "2.0.2"
 raw-window-handle = "0.6.2"
 tray-icon = { version = "0.29.0", default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }
 rust-i18n = "4.2.4"
 windows = { version = "0.101.0", default-features = false, features = [
@@ -78,4 +77,5 @@ codegen-units = 1
 panic = "abort"
 
 [build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 winres = "0.1.12"

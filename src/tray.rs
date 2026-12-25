@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use image::{Rgba, RgbaImage, imageops};
 use rust_i18n::t;
 use smol::Timer;
 use smol::channel::Sender;
@@ -13,8 +12,10 @@ use crate::memory::{MemorySection, SystemWorkingSet};
 
 /// 优化进行中每次旋转 90° 的间隔。
 const SPIN_STEP_MS: u64 = 96;
-/// 托盘帧已预缩放一次；动画绝不可再拷贝 512px 源图。
-const TRAY_ICON_SIZE: u32 = 32;
+/// 四张等大的正方形 RGBA 图，按顺时针方向排列。
+const TRAY_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray.rgba"));
+const FRAME_BYTES: usize = TRAY_RGBA.len() / 4;
+const TRAY_ICON_SIZE: u32 = (FRAME_BYTES / 4).isqrt() as u32;
 
 struct TrayMenuState {
     locale: String,
@@ -120,7 +121,7 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
 
-        let icon_frames = build_icon_frames(load_icon_source())?;
+        let icon_frames = build_icon_frames()?;
 
         let tray_icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
@@ -202,16 +203,11 @@ impl Tray {
     }
 }
 
-fn icon_from_rgba(frame: RgbaImage) -> anyhow::Result<Icon> {
-    let (width, height) = frame.dimensions();
-    Ok(Icon::from_rgba(frame.into_raw(), width, height)?)
-}
-
-fn build_icon_frames(source: RgbaImage) -> anyhow::Result<[Icon; 4]> {
-    let right = icon_from_rgba(imageops::rotate90(&source))?;
-    let inverted = icon_from_rgba(imageops::rotate180(&source))?;
-    let left = icon_from_rgba(imageops::rotate270(&source))?;
-    Ok([icon_from_rgba(source)?, right, inverted, left])
+fn build_icon_frames() -> anyhow::Result<[Icon; 4]> {
+    let (frames, _) = TRAY_RGBA.as_chunks::<FRAME_BYTES>();
+    let icon =
+        |index: usize| Icon::from_rgba(frames[index].to_vec(), TRAY_ICON_SIZE, TRAY_ICON_SIZE);
+    Ok([icon(0)?, icon(1)?, icon(2)?, icon(3)?])
 }
 
 pub fn format_memory_tooltip(
@@ -256,34 +252,6 @@ fn install_event_handlers(tx: Sender<TrayCommand>) {
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let _ = tx.try_send(TrayCommand::MenuAction(event.id().0.clone()));
     })));
-}
-
-fn load_icon_source() -> RgbaImage {
-    load_app_icon_rgba().unwrap_or_else(|_| fallback_icon_rgba())
-}
-
-fn load_app_icon_rgba() -> anyhow::Result<RgbaImage> {
-    let png_data = include_bytes!("../App.png");
-    let img = image::load_from_memory(png_data)?;
-    Ok(img
-        .resize(
-            TRAY_ICON_SIZE,
-            TRAY_ICON_SIZE,
-            imageops::FilterType::Lanczos3,
-        )
-        .into_rgba8())
-}
-
-fn fallback_icon_rgba() -> RgbaImage {
-    RgbaImage::from_fn(16, 16, |x, y| {
-        let dx = x as f32 - 7.5;
-        let dy = y as f32 - 7.5;
-        if dx * dx + dy * dy < 49.0 {
-            Rgba([39, 174, 96, 255])
-        } else {
-            Rgba([0; 4])
-        }
-    })
 }
 
 pub fn dispatch_command(
@@ -382,9 +350,17 @@ mod tests {
     }
 
     #[test]
-    fn tray_animation_source_is_pre_scaled() {
-        let source = load_icon_source();
-        assert_eq!(source.dimensions(), (TRAY_ICON_SIZE, TRAY_ICON_SIZE));
-        assert_eq!(source.len(), (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize);
+    fn tray_animation_rotates_the_scaled_icon_clockwise() {
+        let (frames, _) = TRAY_RGBA.as_chunks::<FRAME_BYTES>();
+        let side = TRAY_ICON_SIZE as usize;
+        assert_eq!(side, 32);
+        for pair in frames.windows(2) {
+            let (before, _) = pair[0].as_chunks::<4>();
+            let (after, _) = pair[1].as_chunks::<4>();
+            for (i, pixel) in before.iter().enumerate() {
+                let (x, y) = (i % side, i / side);
+                assert_eq!(after[x * side + side - 1 - y], *pixel);
+            }
+        }
     }
 }
