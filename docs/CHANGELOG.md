@@ -5,6 +5,20 @@
 **编写约定**（详见 `AGENTS.md` → Documentation & Changelog）：每个版本只记录相对上一 tag 的**最终差异**，不记录开发过程中的中间修改或逐步修复。
 
 
+## [1.3.0] - 2026-12-25
+
+### 新增
+
+- **自动清理状态与重试**：设置和托盘菜单会提示未选择清理区域、低内存监听失败或仅阈值生效。重新选择区域后自动恢复；监听失败时可在设置中重试。
+- **智能退避**：连续两次自动清理均未降低物理内存占用率，且每次可用内存增量都不足 64 MiB 时，阈值清理的冷却时间从 10 分钟延长至 20 分钟，之后可延长至 40、60 分钟。任一指标改善达标后恢复 10 分钟。手动清理和 Windows 低内存通知不受冷却限制。
+- **繁体中文**：支持手动切换至繁体中文（台湾），跟随系统时可自动识别台湾、香港和澳门的中文语言设置。
+
+### 变更
+
+- **清理反馈**：成功通知优先显示内存变化，失败时保留出错区域。设置会提示 Windows 已阻止通知；清理历史以当前语言解释常见失败原因，悬停可查看原始诊断信息。连续操作时，新结果不再被上一次的计时器提前清除。
+- **常驻与体积**：减少冷却期间的内存查询和托盘后台线程，按需嵌入界面图标，并在构建时生成托盘动画帧。
+- **构建依赖**：升级 `gpui-kit` 至 1.1.0、`tray-icon` 至 0.29.0、`windows` 至 0.101.0，使用最新稳定版 Rust 构建。
+
 ## [1.2.1] - 2026-11-16
 
 ### 新增
@@ -203,6 +217,20 @@ Records Memory Cleaner releases. Format follows [Keep a Changelog](https://keepa
 
 
 
+## [1.3.0] - 2026-12-25
+
+### Added
+
+- **Automatic cleanup status and retry** — Settings and the tray menu now indicate when no areas are selected, the low-memory monitor fails, or only the usage threshold remains active. Selecting an area resumes cleanup. Retry a failed monitor from settings.
+- **Adaptive cooldown** — If two consecutive automatic cleanups neither lower physical memory usage by a percentage point nor increase available memory by at least 64 MiB, the threshold cooldown rises from 10 to 20 minutes, then to 40 and 60 minutes on further low-impact runs. Either improvement restores the 10-minute interval. Manual cleanup and Windows low-memory notifications bypass the cooldown.
+- **Traditional Chinese** — Select Traditional Chinese (Taiwan) or follow the system language for Chinese locales in Taiwan, Hong Kong, and Macao.
+
+### Changed
+
+- **Cleanup feedback** — Success notifications prioritize memory changes, while failures identify affected areas. Settings indicate when Windows blocks notifications. Cleanup history explains common failures in the current language and shows the original diagnostics on hover. An earlier timer no longer clears a newer result.
+- **Background activity and size** — Fewer memory queries during cooldown and fewer tray worker threads. Only the required interface icons are embedded, and tray animation frames are generated at build time.
+- **Build dependencies** — Updated `gpui-kit` to 1.1.0, `tray-icon` to 0.29.0, and `windows` to 0.101.0. Builds use the latest stable Rust.
+
 ## [1.2.1] - 2026-11-16
 
 ### Added
@@ -388,7 +416,8 @@ Since [1.0.0]: process exclusion, global cleanup hotkey (default Ctrl+Alt+C) wit
 
 Initial public release: 8 memory cleanup regions, GPUI UI, system tray, administrator elevation, settings persistence.
 
-[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.1.2...v1.2.0
 [1.1.2]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.1.1...v1.1.2

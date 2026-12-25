@@ -119,7 +119,7 @@ cargo run --release
 | Windows 11 | build ≥ 22000 | 默认圆角（`radius` 6px / `radius_lg` 8px） |
 | Windows 10 | build &lt; 22000 | 直角（`radius` / `radius_lg` 为 0，关闭遵循主题开关的组件阴影） |
 
-按钮、GroupBox 卡片、开关、复选框、对话框、设置面板等均跟随主题 `radius`；内存环形图保持圆形。普通按钮悬浮提示在 Windows 10 下关闭阴影并保留边框。当前 `gpui-component 0.9.1` 的对话框与悬浮提示（含图表悬浮卡片）仍自行绘制阴影，公开接口无法统一关闭；这些面板仍为直角。原生窗口阴影、托盘菜单和 Windows 通知由系统控制。实现见 `src/ui/theme.rs` 与 `src/win32/os.rs`。
+按钮、GroupBox 卡片、开关、复选框、对话框、设置面板等均跟随主题 `radius`；内存环形图保持圆形。普通按钮悬浮提示在 Windows 10 下关闭阴影并保留边框。组件库自行绘制的阴影不一定遵循主题开关。原生窗口阴影、托盘菜单和 Windows 通知由系统控制。实现见 `src/ui/theme.rs` 与 `src/win32/os.rs`。
 
 ## 清理区域
 
@@ -170,12 +170,12 @@ cargo run --release
 | 依赖 | 用途 |
 |------|------|
 | [Rust](https://www.rust-lang.org/) | 语言与运行时 |
-| [gpui-kit](https://github.com/longbridge/gpui-kit) 0.9.1 | GPU 加速 UI 框架与组件库（启用 `gpui-fast` 后端，保留默认组件与资源） |
-| [windows-rs](https://github.com/microsoft/windows-rs) 0.62 | Win32 API（内存管理、权限、窗口控制、Toast、RegisterHotKey） |
-| [tray-icon](https://crates.io/crates/tray-icon) | 系统托盘图标与菜单 |
+| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.1.0 | GPU 加速 UI 框架与组件库（`gpui-pre` 后端，按需嵌入界面图标） |
+| [windows-rs](https://github.com/microsoft/windows-rs) 0.101.0 | Win32 API（内存管理、权限、窗口控制、Toast、RegisterHotKey） |
+| [tray-icon](https://crates.io/crates/tray-icon) 0.29.0 | 系统托盘图标与菜单 |
 | [smol](https://crates.io/crates/smol) | 异步定时与阻塞任务卸载 |
 | [rust-i18n](https://crates.io/crates/rust-i18n) | 界面国际化（`locales/zh-CN.yml`） |
-| [image](https://crates.io/crates/image) | 托盘 PNG 解码与缩放 |
+| [image](https://crates.io/crates/image) | 构建时解码、缩放并生成托盘动画帧 |
 
 ## 项目结构
 

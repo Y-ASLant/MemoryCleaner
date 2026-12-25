@@ -119,7 +119,7 @@ At startup, the system build number is detected via `RtlGetVersion`, and gpui-ki
 | Windows 11 | build ≥ 22000 | Default rounded corners (`radius` 6px / `radius_lg` 8px) |
 | Windows 10 | build < 22000 | Square corners (`radius` / `radius_lg` set to 0; component shadows that honor the theme flag are disabled) |
 
-Buttons, GroupBox cards, switches, checkboxes, dialogs, settings panels, etc. all follow the theme `radius`; memory ring charts remain circular. Ordinary button tooltips disable shadows on Windows 10 while retaining their borders. In `gpui-component 0.9.1`, dialogs and tooltips (including chart hover cards) still draw their own shadows without a public override; these surfaces remain square. Native window shadows, tray menus, and Windows notifications are controlled by the OS. Implementation in `src/ui/theme.rs` and `src/win32/os.rs`.
+Buttons, GroupBox cards, switches, checkboxes, dialogs, and settings panels follow the theme `radius`; memory rings remain circular. Ordinary button tooltips disable shadows on Windows 10 while retaining their borders. Shadows drawn by components may not follow the theme setting. Native window shadows, tray menus, and Windows notifications are controlled by the OS. Implementation in `src/ui/theme.rs` and `src/win32/os.rs`.
 
 ## Cleanup Regions
 
@@ -170,12 +170,12 @@ Committed memory uses `GetPerformanceInfo` to show system-wide commit usage and 
 | Dependency | Purpose |
 |------------|---------|
 | [Rust](https://www.rust-lang.org/) | Language and runtime |
-| [gpui-kit](https://github.com/longbridge/gpui-kit) 0.9.1 | GPU-accelerated UI framework and component library (`gpui-fast` backend enabled, with default components and assets) |
-| [windows-rs](https://github.com/microsoft/windows-rs) 0.62 | Win32 API (memory management, privileges, window control, Toast, RegisterHotKey) |
-| [tray-icon](https://crates.io/crates/tray-icon) | System tray icon and menu |
+| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.1.0 | GPU-accelerated UI framework and components (`gpui-pre` backend, embedding only the required icons) |
+| [windows-rs](https://github.com/microsoft/windows-rs) 0.101.0 | Win32 API (memory management, privileges, window control, Toast, RegisterHotKey) |
+| [tray-icon](https://crates.io/crates/tray-icon) 0.29.0 | System tray icon and menu |
 | [smol](https://crates.io/crates/smol) | Async scheduling and blocking task offload |
 | [rust-i18n](https://crates.io/crates/rust-i18n) | Interface internationalization (`locales/zh-CN.yml`) |
-| [image](https://crates.io/crates/image) | Tray PNG decoding and scaling |
+| [image](https://crates.io/crates/image) | Decode, scale, and generate tray animation frames at build time |
 
 ## Project Structure
 
