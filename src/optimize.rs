@@ -56,6 +56,11 @@ impl MemoryAreas {
     pub fn label(self) -> String {
         t!(self.label_key()).to_string()
     }
+
+    /// Resolve at presentation time, even when the locale changed during cleanup.
+    pub(crate) fn result_labels(areas: &[Self]) -> Vec<String> {
+        areas.iter().map(|area| area.label()).collect()
+    }
 }
 
 const OPTIMIZE_STEPS: &[MemoryAreas] = &[
@@ -189,6 +194,20 @@ fn optimize_modified_file_cache() -> Result<()> {
 mod tests {
     use super::*;
     use crate::locale::with_locale;
+
+    #[test]
+    fn failed_step_uses_the_result_locale() {
+        with_locale("zh-CN", || {
+            let plan = step_plan(MemoryAreas::SYSTEM_FILE_CACHE).unwrap();
+            rust_i18n::set_locale("zh-TW");
+            let labels = MemoryAreas::result_labels(&[plan[0].area]);
+            let (_, body) = crate::messages::cleanup_toast(&[], &[&labels[0]], "");
+            assert!(
+                body.contains(&MemoryAreas::SYSTEM_FILE_CACHE.label()),
+                "{body}"
+            );
+        });
+    }
 
     #[test]
     fn step_plan_rejects_empty_selection() {

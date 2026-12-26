@@ -32,11 +32,11 @@ main.rs → OS gate → wake-signal → ensure_elevated() → wake-signal retry
 
 - **Entry flow:** `main.rs` → minimum-OS gate (`win32::os::is_supported`, build ≥ 9200 = Windows 8) → wake existing instance (before elevation) → `ensure_elevated()` → wake retry → single-instance mutex + event watcher → `locale::apply` → `notification::init` → hotkey sender → `tray::install` on main thread → `Runtime::start` → `tray::run_loop` (commands + Win32 messages).
 - **No GPUI / no main window:** Tray icon + menu + optional taskbar metrics strip. `TrayIcon` / muda items are **not `Send`**; state lives in `thread_local!` on the main thread. Background work posts `TrayCommand`s; only the main loop calls tray APIs.
-- **i18n:** `rust-i18n` with `locales/zh-CN.yml` (`_version: 2`, zh-CN + en). `settings.language` is `auto` | `zh-CN` | `en`; `auto` uses `GetUserDefaultUILanguage`. Language menu updates locale and tray labels immediately.
+- **i18n:** `rust-i18n` with `locales/zh-CN.yml` (`_version: 2`, zh-CN, zh-TW, en). `settings.language` is `auto` | `zh-TW` | `zh-CN` | `en`; `auto` uses `GetUserDefaultUILanguage`. Language menu updates locale and tray labels immediately.
 - **Native layer:** `src/win32/` wraps Win32/NT APIs; `src/optimize.rs` runs cleanup steps on a worker thread.
 - **Console suppression:** `#![windows_subsystem = "windows"]`; diagnostics via `OutputDebugStringA` / optional `App.log`.
 - **Tray command channel:** One `mpsc` carries tray clicks/menu, hotkeys, single-instance wake, low-memory, spin frames, and optimize finished into the main `run_loop`.
-- **Automatic cleanup:** Low-memory `MemoryNotificationMonitor` + threshold poll thread; both honor `auto_cleanup_enabled`. Threshold `0` disables threshold triggers.
+- **Automatic cleanup:** The low-memory monitor runs only when cleanup is enabled and at least one area is selected. Threshold checks share the periodic metrics tick (including the main-loop fallback). Require two readings at least five seconds apart. A threshold of zero disables polling.
 - **Settings via tray:** Cleanup area checks (standby variants mutually exclusive), auto-cleanup, threshold presets, run at startup, notifications, debug log, hotkey enable, taskbar window, language, open config folder. **Hotkey chord string** is TOML-only (no GUI recorder).
 - **Hotkey:** Transactional rebind in `win32::hotkey` (`RegisterHotKey` worker thread). Enable/disable from tray; chord edit via `settings.toml`.
 - **Startup:** Task Scheduler logon task `/RL HIGHEST`; always tray-only (no “launch hidden window”).
@@ -49,7 +49,7 @@ main.rs → OS gate → wake-signal → ensure_elevated() → wake-signal retry
 | Path | Purpose |
 |---|---|
 | `src/` | Application source (`main.rs` entry, `runtime.rs` core) |
-| `locales/` | rust-i18n YAML (`zh-CN.yml`, zh-CN + en) |
+| `locales/` | rust-i18n YAML (`zh-CN.yml`, zh-CN, zh-TW, en) |
 | `docs/` | Changelog and technical notes |
 | `.github/workflows/` | Build / tag-release |
 | `src/win32/` | Win32/NT bindings |
@@ -78,7 +78,7 @@ just clean
 - `unsafe` concentrated in `src/win32/` and `optimize.rs`.
 - Settings: atomic TOML write under `%APPDATA%\MemoryCleanerLite\settings.toml`.
 - `MemoryAreas` bitflags in `optimize.rs`.
-- Embedded `App.ico` (`winres`) / `App.png` (`include_bytes!` in tray).
+- `build.rs` uses `winresource` to embed `App.ico` as resource 1 and four precomputed tray frames from `App.png` as resources 2–5.
 - Debug logging: `log_msg` → OutputDebugString; `log::write` → `App.log` when enabled (default off; single file ≤ 2 MiB).
 
 ## Important Files
@@ -113,7 +113,7 @@ just clean
 
 - `docs/CHANGELOG.md` — 中文 above, English below, `---` separator.
 - Each release = final diff vs previous tag only.
-- Sections: 新增/变更/移除 · Added/Changed/Removed.
+- Sections: 新增/变更/修复/移除 · Added/Changed/Fixed/Removed.
 - Version bump: `Cargo.toml` + changelog + tag.
 
 ## Testing & QA
