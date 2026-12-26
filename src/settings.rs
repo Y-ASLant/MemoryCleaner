@@ -81,6 +81,9 @@ impl CleanupHistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Runtime only. A fallback snapshot must not replace a recoverable file or change logon tasks.
+    #[serde(skip)]
+    pub load_error: Option<String>,
     pub always_on_top: bool,
     /// 经最高权限登录任务静默启动到通知区域。
     pub run_at_startup: bool,
@@ -110,6 +113,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            load_error: None,
             always_on_top: false,
             run_at_startup: false,
             close_to_notification_area: true,
@@ -168,19 +172,43 @@ impl Settings {
 
     pub fn load() -> Self {
         let path = Self::config_path();
+        let fallback = |detail: String| {
+            crate::log_msg(&format!("[settings] cannot load {detail}"));
+            Self {
+                load_error: Some(detail),
+                ..Self::default()
+            }
+        };
         let mut settings = match std::fs::read_to_string(&path) {
+            Ok(content)
+                if content.lines().all(|line| {
+                    let line = line.trim();
+                    line.is_empty() || line.starts_with('#')
+                }) =>
+            {
+                fallback(format!("{}:1:1", path.display()))
+            }
             Ok(content) => match toml::from_str(&content) {
                 Ok(settings) => settings,
                 Err(e) => {
-                    crate::log_msg(&format!("Failed to parse {}: {e}", path.display()));
-                    Self::default()
+                    // Show the location without copying any settings values into logs or UI.
+                    let mut detail = path.display().to_string();
+                    if let Some(prefix) = e.span().and_then(|span| content.get(..span.start)) {
+                        let line = prefix.matches('\n').count() + 1;
+                        let column = prefix
+                            .rsplit('\n')
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .count()
+                            + 1;
+                        detail.push_str(&format!(":{line}:{column}"));
+                    }
+                    fallback(detail)
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => {
-                crate::log_msg(&format!("Failed to read {}: {e}", path.display()));
-                Self::default()
-            }
+            Err(e) => fallback(format!("{} ({e})", path.display())),
         };
         settings.normalize();
         settings
@@ -273,6 +301,12 @@ impl Settings {
             current.load(std::sync::atomic::Ordering::Relaxed) != expected
         }) {
             return Ok(());
+        }
+        if self.load_error.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings were not loaded; repair the file and restart",
+            ));
         }
         std::fs::create_dir_all(Self::config_dir())?;
         let content = toml::to_string_pretty(self).map_err(std::io::Error::other)?;

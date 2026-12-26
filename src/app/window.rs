@@ -209,6 +209,9 @@ impl MemoryCleanerApp {
     }
 
     pub(crate) fn queue_settings_save(&mut self, cx: &mut Context<Self>) {
+        if self.settings.load_error.is_some() {
+            return;
+        }
         use std::sync::atomic::Ordering;
         let generation = self
             .settings_save_gen
@@ -360,7 +363,9 @@ impl MemoryCleanerApp {
     pub fn save_settings_on_close(&self) {
         self.settings_save_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.settings.save();
+        if self.settings.load_error.is_none() {
+            self.settings.save();
+        }
     }
 
     pub fn request_close(&mut self, source: &str, window: &mut Window) -> bool {

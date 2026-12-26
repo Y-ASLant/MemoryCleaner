@@ -63,6 +63,12 @@ impl TrayMenuState {
     }
 }
 
+// Native check items toggle before dispatch, even if the logical value stays unchanged.
+fn sync_startup_item(item: &CheckMenuItem, checked: bool, enabled: bool) {
+    item.set_checked(checked);
+    item.set_enabled(enabled);
+}
+
 pub struct Tray {
     icon: TrayIcon,
     icon_frames: [Icon; 4],
@@ -169,6 +175,10 @@ impl Tray {
     pub(crate) fn stop_spin(&mut self) {
         self.spin.take();
         let _ = self.icon.set_icon(Some(self.icon_frames[0].clone()));
+    }
+
+    pub(crate) fn set_startup_state(&self, checked: bool, enabled: bool) {
+        sync_startup_item(&self.run_at_startup, checked, enabled);
     }
 
     pub(crate) fn sync_display(
@@ -356,6 +366,20 @@ mod tests {
                 "Physical: 46%\nCommitted: 86%\nSystem working set: —"
             );
         });
+    }
+
+    #[test]
+    fn failed_startup_update_restores_native_check_even_if_setting_did_not_change() {
+        let item = CheckMenuItem::new("startup", true, false, None);
+        item.set_checked(true);
+        sync_startup_item(&item, false, false);
+        assert!(!item.is_checked());
+        assert!(!item.is_enabled());
+        sync_startup_item(&item, false, true);
+        assert!(!item.is_checked());
+        assert!(item.is_enabled());
+        sync_startup_item(&item, true, true);
+        assert!(item.is_checked());
     }
 
     #[test]

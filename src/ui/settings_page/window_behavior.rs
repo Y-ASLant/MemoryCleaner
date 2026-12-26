@@ -405,17 +405,22 @@ pub fn render_window_behavior_dialog(
     let settings = &state.settings;
     let startup_pending = state.startup_setting_pending;
     let startup_failed = state.startup_setting_failed;
+    let load_failed = settings.load_error.is_some();
     let save_failed = state.settings_save_failed;
     let auto_cleanup = state.auto_cleanup_status();
 
     v_flex()
         .w_full()
         .gap(px(2.))
-        .when(save_failed, |view| {
+        .when(load_failed || save_failed, |view| {
             view.child(
-                Label::new(t!("settings.save_failed").to_string())
-                    .text_sm()
-                    .text_color(cx.theme().danger),
+                Label::new(if let Some(location) = &settings.load_error {
+                    format!("{}\n{location}", t!("settings.load_failed"))
+                } else {
+                    t!("settings.save_failed").to_string()
+                })
+                .text_sm()
+                .text_color(cx.theme().danger),
             )
         })
         .child(render_language_selector(&weak, muted, foreground, cx))
@@ -490,7 +495,7 @@ pub fn render_window_behavior_dialog(
                     t!("settings.run_at_startup_desc").to_string()
                 },
                 checked: settings.run_at_startup,
-                disabled: startup_pending,
+                disabled: startup_pending || load_failed,
             },
             if startup_failed {
                 cx.theme().danger

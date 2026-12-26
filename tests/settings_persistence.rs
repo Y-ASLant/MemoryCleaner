@@ -108,3 +108,56 @@ fn traditional_chinese_persists_across_restarts() {
         assert!(!restored.cleanup_hotkey_enabled);
     });
 }
+
+#[test]
+fn damaged_file_survives_close_until_a_successful_reload() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let broken = "run_at_startup = true\nlanguage = 'zh-TW'\nexcluded_processes = [";
+        fs::write(&path, broken).unwrap();
+        let fallback = Settings::load();
+        let diagnostic = fallback.load_error.as_deref().unwrap();
+        assert!(diagnostic.contains("settings.toml:3:"));
+        assert!(!diagnostic.contains("excluded_processes = ["));
+        assert!(fallback.load_error.is_some());
+        assert!(fallback.try_save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let valid = "run_at_startup = true\nlanguage = 'zh-TW'\n";
+        fs::write(&path, valid).unwrap();
+        assert!(fallback.try_save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+        let restored = Settings::load();
+        assert!(restored.run_at_startup);
+        restored.try_save().unwrap();
+    });
+}
+
+#[test]
+fn read_failure_cannot_become_a_first_run_when_the_path_recovers() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        fs::create_dir_all(&path).unwrap();
+        let fallback = Settings::load();
+        assert!(fallback.load_error.is_some());
+        fs::remove_dir(&path).unwrap();
+        assert!(fallback.try_save().is_err());
+        assert!(!path.exists());
+        let first_run = Settings::load();
+        assert!(first_run.load_error.is_none());
+        first_run.try_save().unwrap();
+        assert!(!fs::read_to_string(path).unwrap().contains("load_error"));
+    });
+}
+
+#[test]
+fn empty_existing_configuration_is_not_a_fresh_install() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, " \n").unwrap();
+        let s = Settings::load();
+        assert!(s.try_save().is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), " \n");
+    });
+}
