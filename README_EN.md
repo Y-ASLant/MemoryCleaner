@@ -182,7 +182,7 @@ Committed memory uses `GetPerformanceInfo` to show system-wide commit usage and 
 ```
 assets/                  # Main-window screenshots (Win10 / Win11) and Lite previews
 locales/
-└── zh-CN.yml            # Chinese & English UI strings (rust-i18n _version: 2 format)
+└── zh-CN.yml            # Simplified Chinese, Traditional Chinese and English UI strings (rust-i18n _version: 2 format)
 
 src/
 ├── lib.rs               # Library crate: rust_i18n! registration and module exports
