@@ -69,8 +69,8 @@ pub async fn open_main_window(
     if launch_hidden {
         cx.update(|cx| {
             handle.update(cx, |_, window, cx| {
-                app_entity.update(cx, |app, _| {
-                    app.destroy_window_to_tray(window, "startup");
+                app_entity.update(cx, |app, cx| {
+                    app.destroy_window_to_tray(window, "startup", cx);
                     app.sync_tray();
                 });
             })
@@ -96,8 +96,8 @@ impl MemoryCleanerApp {
         window.on_window_should_close(cx, move |window, gpui_app| {
             crate::log_msg("[close] on_window_should_close");
             let should_close = weak
-                .update(gpui_app, |this, _| {
-                    this.request_close("should_close", window)
+                .update(gpui_app, |this, cx| {
+                    this.request_close("should_close", window, cx)
                 })
                 .unwrap_or(true);
 
@@ -115,31 +115,31 @@ impl MemoryCleanerApp {
             ));
         }
 
-        if !launch_hidden {
-            self.start_memory_refresh(cx);
-        }
+        self.sync_memory_refresh(cx);
     }
 
-    fn pause_memory_refresh(&mut self) {
+    /// 可见时共用界面采样；隐藏时只唤醒仍有工作的自动清理监视器。
+    pub(super) fn sync_memory_refresh(&mut self, cx: &mut Context<Self>) {
         self.memory_refresh_task.take();
-    }
-
-    fn start_memory_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.memory_refresh_task.is_some() || !self.window_visible() {
+        let Some(mut delay) = self.memory_refresh_delay(Instant::now()) else {
             return;
-        }
-
+        };
         self.memory_refresh_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(MEMORY_REFRESH_INTERVAL).await;
-                let Ok(()) = this.update(cx, |app, cx| {
-                    if app.window_visible() && app.refresh_memory() {
+                Timer::after(delay).await;
+                let Ok(Some(next)) = this.update(cx, |app, cx| {
+                    let visible = app.window_visible();
+                    if visible && app.refresh_memory() {
                         cx.notify();
                         app.sync_tray();
                     }
+                    let now = Instant::now();
+                    app.poll_auto_cleanup(now, visible, cx);
+                    app.memory_refresh_delay(now)
                 }) else {
                     break;
                 };
+                delay = next;
             }
         }));
     }
@@ -260,12 +260,7 @@ impl MemoryCleanerApp {
         let system_working_set = SystemWorkingSet::query().ok();
         let working_set_changed = self.system_working_set != system_working_set;
         self.system_working_set = system_working_set;
-        let (physical, virtual_mem) = query_sections().unwrap_or_else(|_| {
-            (
-                MemorySection::unavailable(&t!("memory.physical")),
-                MemorySection::unavailable(&t!("memory.virtual")),
-            )
-        });
+        let (physical, virtual_mem) = query_sections();
 
         let changed = self.physical != physical || self.virtual_mem != virtual_mem;
         if changed {
@@ -317,7 +312,7 @@ impl MemoryCleanerApp {
                 Ok(Ok(())) => {
                     self.window_shown = true;
                     self.refresh_memory_with_animation(false);
-                    self.start_memory_refresh(cx);
+                    self.sync_memory_refresh(cx);
                     cx.notify();
                     self.sync_tray();
                     return;
@@ -346,16 +341,21 @@ impl MemoryCleanerApp {
             ));
         }
         self.window_shown = false;
-        self.pause_memory_refresh();
+        self.sync_memory_refresh(cx);
     }
 
     /// 移除 GPUI 窗口并丢弃句柄。`activate_window` 会经
     /// `open_window()` 重建。
-    fn destroy_window_to_tray(&mut self, window: &mut Window, source: &str) {
+    fn destroy_window_to_tray(
+        &mut self,
+        window: &mut Window,
+        source: &str,
+        cx: &mut Context<Self>,
+    ) {
         window.remove_window();
         self.window = None;
         self.window_shown = false;
-        self.pause_memory_refresh();
+        self.sync_memory_refresh(cx);
         crate::log_msg(&format!("[close] hide_to_tray destroy ok source={source}"));
     }
 
@@ -368,14 +368,19 @@ impl MemoryCleanerApp {
         }
     }
 
-    pub fn request_close(&mut self, source: &str, window: &mut Window) -> bool {
+    pub fn request_close(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         crate::log_msg(&format!(
             "[close] request_close source={source} close_to_tray={}",
             self.settings.close_to_notification_area
         ));
         self.save_settings_on_close();
         if self.settings.close_to_notification_area {
-            self.destroy_window_to_tray(window, source);
+            self.destroy_window_to_tray(window, source, cx);
             self.sync_tray();
             false
         } else {

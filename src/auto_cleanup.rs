@@ -34,7 +34,7 @@ impl AutoCleanupStatus {
     }
 }
 
-/// 自动清理监视器重新评估触发条件的间隔。
+/// 计入持续高占用的两次读数至少相隔五秒。
 pub const AUTO_CLEANUP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 连续高于阈值多少次轮询后才触发阈值清理，
 /// 避免瞬时尖峰误触发。
@@ -69,18 +69,34 @@ impl From<AutoCleanupSource> for crate::settings::CleanupHistorySource {
 
 const MIN_AVAILABLE_GAIN: u64 = 64 * 1024 * 1024;
 
-/// 只对阈值触发退避；系统低内存通知和手动操作不经过阈值计时器。
+const RETRY_SECONDS: [u64; 5] = [30, 60, 120, 300, 600];
+
+/// 低收益冷却只影响阈值；完全失败的重试间隔适用于两种自动触发。
 #[derive(Default)]
 pub(crate) struct ThresholdSchedule {
     last_automatic: Option<Instant>,
     low_yield_streak: u8,
+    retry_at: Option<Instant>,
+    retry_step: usize,
+    last_high: Option<Instant>,
+    above_threshold_ticks: u32,
 }
 
 impl ThresholdSchedule {
-    /// 返回是否应按本次自动清理的起点重新安排阈值采样。
-    pub(crate) fn record(&mut self, started: Instant, result: &CleanupHistoryEntry) -> bool {
+    pub(crate) fn record(&mut self, started: Instant, result: &CleanupHistoryEntry) {
+        self.reset_samples();
+        if result.completed_count > 0 {
+            self.retry_at = None;
+            self.retry_step = 0;
+        }
         if result.source == CleanupHistorySource::Manual {
-            return false;
+            return;
+        }
+        if result.completed_count == 0 {
+            let finished = started + Duration::from_millis(result.duration_millis);
+            self.retry_at = Some(finished + Duration::from_secs(RETRY_SECONDS[self.retry_step]));
+            self.retry_step = (self.retry_step + 1).min(RETRY_SECONDS.len() - 1);
+            return;
         }
         self.last_automatic = Some(started);
         if result.memory_sample_available {
@@ -93,7 +109,39 @@ impl ThresholdSchedule {
                 self.low_yield_streak = self.low_yield_streak.saturating_add(1);
             }
         }
-        true
+    }
+
+    pub(crate) fn retry_delay(&self, now: Instant) -> Duration {
+        self.retry_at
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    pub(crate) fn reset_samples(&mut self) {
+        self.above_threshold_ticks = 0;
+        self.last_high = None;
+    }
+
+    pub(crate) fn sample(&mut self, now: Instant, load: Option<u32>, threshold: u32) -> bool {
+        if threshold == 0 || load.is_none_or(|load| load < threshold) {
+            self.reset_samples();
+            return false;
+        }
+        if let Some(last) = self.last_high {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < AUTO_CLEANUP_POLL_INTERVAL {
+                return false;
+            }
+            if elapsed >= AUTO_CLEANUP_POLL_INTERVAL * 2 {
+                self.reset_samples();
+            }
+        }
+        self.last_high = Some(now);
+        self.above_threshold_ticks = self.above_threshold_ticks.saturating_add(1);
+        let due = threshold_trigger_due(self.above_threshold_ticks, self.remaining(now).is_zero());
+        if due {
+            self.reset_samples();
+        }
+        due
     }
 
     pub(crate) fn cooldown(&self) -> Duration {
@@ -107,18 +155,18 @@ impl ThresholdSchedule {
     }
 
     pub(crate) fn remaining(&self, now: Instant) -> Duration {
-        self.last_automatic.map_or(Duration::ZERO, |last| {
-            self.cooldown()
-                .saturating_sub(now.saturating_duration_since(last))
-        })
+        self.last_automatic
+            .map_or(Duration::ZERO, |last| {
+                self.cooldown()
+                    .saturating_sub(now.saturating_duration_since(last))
+            })
+            .max(self.retry_delay(now))
     }
 
-    pub(crate) fn poll_delay(&self, now: Instant) -> Duration {
-        // 冷却到期时必须已有足够的连续采样，不能再多等一轮。
+    /// 冷却临近结束时再开始采样，避免隐藏到托盘后空转。
+    pub(crate) fn until_sampling(&self, now: Instant) -> Duration {
         let sample_window = AUTO_CLEANUP_POLL_INTERVAL * (AUTO_CLEANUP_SUSTAINED_TICKS - 1);
-        self.remaining(now)
-            .saturating_sub(sample_window)
-            .max(AUTO_CLEANUP_POLL_INTERVAL)
+        self.remaining(now).saturating_sub(sample_window)
     }
 }
 
@@ -268,13 +316,52 @@ mod tests {
         let mut schedule = ThresholdSchedule::default();
         let start = Instant::now();
         assert!(schedule.remaining(start).is_zero());
-        assert_eq!(schedule.poll_delay(start), AUTO_CLEANUP_POLL_INTERVAL);
+        assert!(schedule.until_sampling(start).is_zero());
         schedule.record(start, &low_yield_result());
         schedule.record(start, &low_yield_result());
-        let first = start + schedule.poll_delay(start);
-        assert!(!schedule.remaining(first).is_zero());
-        let second = first + schedule.poll_delay(first);
-        assert_eq!(second, start + schedule.cooldown());
-        assert_eq!(schedule.poll_delay(second), AUTO_CLEANUP_POLL_INTERVAL);
+        let first = start + schedule.until_sampling(start);
+        assert!(!schedule.sample(first, Some(90), 80));
+        assert!(schedule.sample(start + schedule.cooldown(), Some(90), 80));
+    }
+
+    #[test]
+    fn brief_dip_and_suspend_restart_the_pressure_window() {
+        let mut schedule = ThresholdSchedule::default();
+        let start = Instant::now();
+        let mut sample =
+            |second, load| schedule.sample(start + Duration::from_secs(second), load, 80);
+        assert!(!sample(0, Some(90)));
+        assert!(!sample(2, Some(79)));
+        assert!(!sample(3, Some(80)));
+        assert!(!sample(5, Some(80)));
+        assert!(sample(8, Some(80)));
+        assert!(!sample(10, Some(95)));
+        assert!(!sample(20, Some(95)));
+        assert!(!sample(23, None));
+        assert!(!sample(25, Some(90)));
+        assert!(sample(30, Some(90)));
+    }
+
+    #[test]
+    fn failed_automatic_cleanup_backs_off_from_completion_until_any_success() {
+        let mut schedule = ThresholdSchedule::default();
+        let mut result = low_yield_result();
+        result.completed_count = 0;
+        result.failed_count = 1;
+        result.duration_millis = 2000;
+        let mut now = Instant::now();
+        for delay in [30, 60, 120, 300, 600, 600] {
+            schedule.record(now, &result);
+            now += Duration::from_secs(2);
+            assert_eq!(schedule.remaining(now), Duration::from_secs(delay));
+            assert_eq!(schedule.retry_delay(now), Duration::from_secs(delay));
+            result.source = CleanupHistorySource::LowMemoryNotification;
+            now += Duration::from_secs(delay);
+        }
+        schedule.record(now, &result);
+        result.completed_count = 1;
+        result.source = CleanupHistorySource::Manual;
+        schedule.record(now, &result);
+        assert!(schedule.remaining(now).is_zero());
     }
 }

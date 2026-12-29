@@ -1,5 +1,7 @@
 use memory_cleaner::optimize::MemoryAreas;
-use memory_cleaner::settings::Settings;
+use memory_cleaner::settings::{
+    CleanupHistoryEntry, CleanupHistorySource, MAX_CLEANUP_HISTORY_ENTRIES, Settings,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -155,9 +157,173 @@ fn empty_existing_configuration_is_not_a_fresh_install() {
     with_temp_appdata(|dir| {
         let path = dir.join("MemoryCleaner/settings.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, " \n").unwrap();
-        let s = Settings::load();
-        assert!(s.try_save().is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), " \n");
+        for empty in [
+            "",
+            " \n",
+            "# comment\r\n # another",
+            "\u{feff}",
+            "\u{feff} \t\r\n",
+            "\u{feff}# comment\r\n\t# another\r\n",
+        ] {
+            fs::write(&path, empty).unwrap();
+            let fallback = Settings::load();
+            assert!(fallback.load_error.is_some());
+            assert!(fallback.try_save().is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), empty);
+        }
+    });
+}
+
+#[test]
+fn valid_bom_document_survives_an_unchanged_close_and_accepts_edits() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "\u{feff}# language\r\nlanguage = 'zh-TW'\r\n";
+        fs::write(&path, text).unwrap();
+        let mut settings = Settings::load();
+        assert!(settings.load_error.is_none());
+        assert_eq!(settings.language, "zh-TW");
+        settings.save();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        settings.always_on_top = true;
+        settings.try_save().unwrap();
+        let saved = Settings::load();
+        assert!(saved.always_on_top);
+        assert_eq!(saved.language, "zh-TW");
+    });
+}
+
+#[test]
+fn damaged_after_load_blocks_edits_and_close_without_losing_pending_changes() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        Settings::default().try_save().unwrap();
+        let mut settings = Settings::load();
+        settings.auto_cleanup_threshold = 87;
+        for damaged in [
+            b"".as_slice(),
+            b"\xef\xbb\xbf # comment\r\n",
+            b"language = 'private",
+            b"auto_cleanup_threshold = '90'",
+            b"\xff\xfe",
+        ] {
+            fs::write(&path, damaged).unwrap();
+            let error = settings.try_save().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!error.to_string().contains("private"));
+            settings.save();
+            assert!(Settings::default().try_save().is_err());
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(settings.try_save().is_err());
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "language = 'en'").unwrap();
+        settings.try_save().unwrap();
+        let saved = Settings::load();
+        assert_eq!(saved.language, "en");
+        assert_eq!(saved.auto_cleanup_threshold, 87);
+    });
+}
+
+#[test]
+fn successive_snapshots_commit_only_local_changes_even_when_reverted() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        let mut live = Settings::load();
+        live.auto_cleanup_threshold = 85;
+        live.clone().try_save().unwrap();
+        fs::write(
+            &path,
+            "language = 'zh-CN'\nrun_at_startup = true\nfuture_option = 42\n",
+        )
+        .unwrap();
+        live.auto_cleanup_threshold = 90;
+        live.clone().try_save().unwrap();
+        let saved = Settings::load();
+        assert_eq!(saved.auto_cleanup_threshold, 90);
+        assert!(saved.run_at_startup);
+        assert_eq!(saved.language, "zh-CN");
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("future_option = 42")
+        );
+
+        live.auto_cleanup_threshold = 0;
+        live.try_save().unwrap();
+        assert_eq!(Settings::load().auto_cleanup_threshold, 0);
+        fs::write(&path, "language = 'en'\nauto_cleanup_threshold = 94").unwrap();
+        live.debug_logging = true;
+        live.clone().try_save().unwrap();
+        live.save();
+        let closed = Settings::load();
+        assert_eq!(closed.language, "en");
+        assert_eq!(closed.auto_cleanup_threshold, 94);
+        assert!(closed.debug_logging);
+    });
+}
+
+#[test]
+fn merge_memory_areas_by_bit_but_commit_standby_as_one_choice() {
+    with_temp_appdata(|dir| {
+        let path = dir.join("MemoryCleaner/settings.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let future = 1u32 << 31;
+        let full = MemoryAreas::STANDBY_LIST.bits();
+        let low = MemoryAreas::STANDBY_LIST_LOW_PRIORITY.bits();
+        let work = MemoryAreas::WORKING_SET.bits();
+        let cache = MemoryAreas::SYSTEM_FILE_CACHE.bits();
+        fs::write(&path, format!("memory_areas = {future}")).unwrap();
+        let mut live = Settings::load();
+        fs::write(&path, format!("memory_areas = {}", future | cache | full)).unwrap();
+        live.memory_areas = work;
+        live.try_save().unwrap();
+        assert_eq!(Settings::load().memory_areas, future | cache | full | work);
+        live.memory_areas |= low;
+        live.try_save().unwrap();
+        assert_eq!(Settings::load().memory_areas, future | cache | low | work);
+    });
+}
+
+fn history_entry(timestamp: u64) -> CleanupHistoryEntry {
+    let mut entry =
+        CleanupHistoryEntry::new(CleanupHistorySource::Manual, 1, 1, 0, 1, 50, 49, 1, 2);
+    entry.completed_at_unix_secs = timestamp;
+    entry
+}
+
+#[test]
+fn concurrent_history_and_exclusion_changes_survive_rollover_and_close() {
+    with_temp_appdata(|_| {
+        let mut initial = Settings {
+            excluded_processes: vec!["old".into(), "removed".into()],
+            ..Settings::default()
+        };
+        for timestamp in 1..=MAX_CLEANUP_HISTORY_ENTRIES as u64 {
+            initial.record_cleanup(history_entry(timestamp));
+        }
+        initial.try_save().unwrap();
+        let mut live = Settings::load();
+        let mut external = Settings::load();
+        external.excluded_processes = vec!["external".into(), "removed".into()];
+        external.record_cleanup(history_entry(101));
+        external.try_save().unwrap();
+        live.excluded_processes = vec!["local".into(), "old".into()];
+        live.record_cleanup(history_entry(102));
+        live.clone().try_save().unwrap();
+        live.save();
+        let saved = Settings::load();
+        assert_eq!(saved.excluded_processes, ["external", "local"]);
+        assert_eq!(saved.cleanup_history.len(), MAX_CLEANUP_HISTORY_ENTRIES);
+        assert_eq!(saved.cleanup_history[0].completed_at_unix_secs, 3);
+        assert!(
+            saved
+                .cleanup_history
+                .ends_with(&[history_entry(101), history_entry(102)])
+        );
     });
 }

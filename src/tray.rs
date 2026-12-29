@@ -7,7 +7,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app::MemoryCleanerApp;
-use crate::auto_cleanup::{AutoCleanupSource, AutoCleanupStatus};
+use crate::auto_cleanup::AutoCleanupStatus;
 use crate::memory::{MemorySection, SystemWorkingSet};
 
 /// 优化进行中每次旋转 90° 的间隔。
@@ -88,8 +88,8 @@ pub enum TrayCommand {
     RefreshTooltip,
     /// 全局热键（`RegisterHotKey`）触发的内存清理。
     Optimize,
-    /// Windows 报告物理内存不足。
-    LowMemory(std::thread::ThreadId),
+    /// Some 为进入低内存的时间；None 表示高内存通知已解除本轮压力。
+    MemoryPressure(std::thread::ThreadId, Option<std::time::Instant>),
     MemoryMonitorFailed(std::thread::ThreadId),
     MenuAction(String),
 }
@@ -289,9 +289,9 @@ pub fn dispatch_command(
             app.sync_tray();
         }
         TrayCommand::Optimize => app.run_optimize(cx),
-        TrayCommand::LowMemory(id) => {
+        TrayCommand::MemoryPressure(id, since) => {
             if app.is_current_monitor(id) {
-                app.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx);
+                app.memory_pressure_changed(since, cx);
             }
         }
         TrayCommand::MemoryMonitorFailed(id) => {

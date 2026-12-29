@@ -1,5 +1,22 @@
 use super::*;
 
+/// 保留未知区域位，只用当前版本支持的区域判断是否需要重新同步监视器。
+fn update_memory_area(settings: &mut Settings, area: MemoryAreas, enabled: bool) -> bool {
+    let mut areas = settings.memory_areas();
+    let was_empty = areas.is_empty();
+    if enabled {
+        // 待机列表变体互斥。
+        match area {
+            MemoryAreas::STANDBY_LIST => areas.remove(MemoryAreas::STANDBY_LIST_LOW_PRIORITY),
+            MemoryAreas::STANDBY_LIST_LOW_PRIORITY => areas.remove(MemoryAreas::STANDBY_LIST),
+            _ => {}
+        }
+    }
+    areas.set(area, enabled);
+    settings.memory_areas = (settings.memory_areas & !MemoryAreas::all().bits()) | areas.bits();
+    was_empty != areas.is_empty()
+}
+
 impl MemoryCleanerApp {
     pub fn apply_locale(&mut self, cx: &mut Context<Self>) {
         locale::apply(&self.settings);
@@ -24,25 +41,7 @@ impl MemoryCleanerApp {
             return;
         }
 
-        let mut areas = self.settings.memory_areas();
-        let was_empty = areas.is_empty();
-        if enabled {
-            // 待机列表变体互斥。
-            match area {
-                MemoryAreas::STANDBY_LIST => {
-                    areas.remove(MemoryAreas::STANDBY_LIST_LOW_PRIORITY);
-                }
-                MemoryAreas::STANDBY_LIST_LOW_PRIORITY => {
-                    areas.remove(MemoryAreas::STANDBY_LIST);
-                }
-                _ => {}
-            }
-            areas.insert(area);
-        } else {
-            areas.remove(area);
-        }
-        self.settings.memory_areas = areas.bits();
-        if was_empty != areas.is_empty() {
+        if update_memory_area(&mut self.settings, area, enabled) {
             self.sync_auto_cleanup_monitors(cx);
         }
         self.queue_settings_save(cx);
@@ -163,7 +162,15 @@ impl MemoryCleanerApp {
         cx.notify();
     }
 
+    pub(super) fn sync_startup_on_launch(&mut self, cx: &mut Context<Self>) {
+        self.update_startup(None, cx);
+    }
+
     pub fn set_run_at_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_startup(Some(enabled), cx);
+    }
+
+    fn update_startup(&mut self, requested: Option<bool>, cx: &mut Context<Self>) {
         if let Some(tray) = &self.tray {
             tray.set_startup_state(self.settings.run_at_startup, false);
         }
@@ -175,20 +182,24 @@ impl MemoryCleanerApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = smol::unblock(move || win32::startup::set_enabled(enabled)).await;
+            let result = smol::unblock(move || match requested {
+                Some(enabled) => win32::startup::set_enabled(enabled).map(|()| enabled),
+                None => win32::startup::migrate_existing(),
+            })
+            .await;
             let _ = this.update(cx, |app, cx| {
                 app.startup_setting_pending = false;
                 app.startup_setting_failed = result.is_err();
                 match result {
-                    Ok(()) => {
+                    Ok(enabled) => {
                         if app.settings.run_at_startup != enabled {
                             app.settings.run_at_startup = enabled;
-                            app.queue_settings_save(cx);
+                            if requested.is_some() {
+                                app.queue_settings_save(cx);
+                            }
                         }
                     }
-                    Err(error) => crate::log_msg(&format!(
-                        "[startup] set_enabled({enabled}) failed: {error:#}"
-                    )),
+                    Err(error) => crate::log_msg(&format!("[startup] sync failed: {error:#}")),
                 }
                 if let Some(tray) = &app.tray {
                     tray.set_startup_state(app.settings.run_at_startup, true);
@@ -313,5 +324,27 @@ impl MemoryCleanerApp {
         }
         self.queue_settings_save(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemoryAreas, Settings, update_memory_area};
+
+    #[test]
+    fn changing_areas_keeps_unknown_bits_out_of_monitor_decisions() {
+        let unknown = 1 << 31;
+        let mut settings = Settings {
+            memory_areas: unknown | MemoryAreas::STANDBY_LIST.bits(),
+            ..Settings::default()
+        };
+        let low = MemoryAreas::STANDBY_LIST_LOW_PRIORITY;
+        assert!(!update_memory_area(&mut settings, low, true));
+        assert_eq!(settings.memory_areas, unknown | low.bits());
+        assert!(update_memory_area(&mut settings, low, false));
+        assert_eq!(settings.memory_areas, unknown);
+        let working_set = MemoryAreas::WORKING_SET;
+        assert!(update_memory_area(&mut settings, working_set, true));
+        assert_eq!(settings.memory_areas, unknown | working_set.bits());
     }
 }

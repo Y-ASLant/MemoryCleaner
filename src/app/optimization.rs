@@ -1,15 +1,20 @@
 use super::*;
 
+const MONITOR_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
-pub(super) struct PendingLowMemory(bool);
+pub(super) struct PendingLowMemory(Option<Instant>);
 
 impl PendingLowMemory {
-    fn defer(&mut self) {
-        self.0 = true;
+    fn ready(&self, busy: bool, retry: Duration, still_low: impl FnOnce() -> bool) -> bool {
+        self.0.is_some() && !busy && retry.is_zero() && still_low()
     }
 
-    fn take_if(&mut self, still_low: impl FnOnce() -> bool) -> bool {
-        std::mem::take(&mut self.0) && still_low()
+    fn completed(&mut self, started: Instant, succeeded: bool) {
+        // 清理期间新到的压力仍需复查，不能让旧回调覆盖它。
+        if succeeded && self.0.is_some_and(|since| since <= started) {
+            self.0 = None;
+        }
     }
 }
 
@@ -17,7 +22,7 @@ fn step_delays(visible: bool) -> Option<(Duration, Duration)> {
     visible.then_some((Duration::from_millis(60), Duration::from_millis(100)))
 }
 
-async fn show_toast(title: String, body: String) {
+async fn show_toast(title: std::borrow::Cow<'static, str>, body: String) {
     if let Err(e) = smol::unblock(move || win32::notification::show(&title, &body)).await {
         crate::log_msg(&format!("[notification] failed: {e:#}"));
     }
@@ -87,7 +92,7 @@ impl MemoryCleanerApp {
     async fn run_optimize_step(
         this: WeakEntity<Self>,
         cx: &mut AsyncApp,
-        name: String,
+        area: MemoryAreas,
         run: optimize::OptimizeStepFn,
         step_index: usize,
         total_steps: usize,
@@ -97,7 +102,7 @@ impl MemoryCleanerApp {
 
         let delays = this
             .update(cx, |app, cx| {
-                app.optimize_step = t!("optimize.step", name = name.clone()).to_string();
+                app.optimize_step = t!("optimize.step", name = area.label()).into_owned();
                 app.set_optimize_percent(step_base * 100.0);
                 cx.notify();
                 step_delays(app.window_visible())
@@ -110,10 +115,6 @@ impl MemoryCleanerApp {
         }
 
         let result = smol::unblock(run).await;
-
-        if let Err(e) = &result {
-            crate::log::write(&format!("[optimize] {name} failed: {e:#}"));
-        }
 
         let _ = this.update(cx, |app, cx| {
             app.set_optimize_percent((step_base + step_span) * 100.0);
@@ -138,12 +139,12 @@ impl MemoryCleanerApp {
 
         let step_base = step_index as f32 / total_steps as f32;
         let step_span = 1.0 / total_steps as f32;
-        let name = MemoryAreas::MODIFIED_FILE_CACHE.label();
+        let area = MemoryAreas::MODIFIED_FILE_CACHE;
 
         let session = match smol::unblock(VolumeFlushSession::open).await {
             Ok(session) if session.is_empty() => {
                 let _ = this.update(cx, |app, cx| {
-                    app.optimize_step = t!("optimize.step", name = name.clone()).to_string();
+                    app.optimize_step = t!("optimize.step", name = area.label()).into_owned();
                     app.set_optimize_percent((step_base + step_span) * 100.0);
                     cx.notify();
                 });
@@ -155,7 +156,7 @@ impl MemoryCleanerApp {
                     "[optimize] modified file cache volume enumeration failed: {error:#}"
                 ));
                 let _ = this.update(cx, |app, cx| {
-                    app.optimize_step = t!("optimize.step", name = name.clone()).to_string();
+                    app.optimize_step = t!("optimize.step", name = area.label()).into_owned();
                     app.set_optimize_percent((step_base + step_span) * 100.0);
                     cx.notify();
                 });
@@ -167,18 +168,18 @@ impl MemoryCleanerApp {
         let mut report = optimize::VolumeFlushReport::default();
 
         for index in 0..volume_total {
-            let volume_label = session.label(index).to_string();
+            let volume_label = session.label(index);
             let sub_base = index as f32 / volume_total as f32;
 
             let _ = this.update(cx, |app, cx| {
                 app.optimize_step = t!(
                     "optimize.step_with_progress",
-                    name = name.clone(),
-                    volume = volume_label.clone(),
-                    current = (index + 1).to_string(),
-                    total = volume_total.to_string()
+                    name = area.label(),
+                    volume = volume_label,
+                    current = index + 1,
+                    total = volume_total
                 )
-                .to_string();
+                .into_owned();
                 app.set_optimize_percent((step_base + sub_base * step_span) * 100.0);
                 cx.notify();
             });
@@ -186,7 +187,7 @@ impl MemoryCleanerApp {
             let session_for_flush = Arc::clone(&session);
             let flush_index = index;
             let flush_result = smol::unblock(move || session_for_flush.flush(flush_index)).await;
-            report.record(&volume_label, flush_result);
+            report.record(volume_label, flush_result);
 
             let _ = this.update(cx, |app, cx| {
                 app.set_optimize_percent(
@@ -206,6 +207,7 @@ impl MemoryCleanerApp {
     pub(crate) fn retry_low_memory_monitor(&mut self, cx: &mut Context<Self>) {
         if self.auto_cleanup_status().can_retry() {
             self.sync_low_memory_monitor();
+            self.sync_memory_refresh(cx);
             self.sync_tray();
             cx.notify();
         }
@@ -221,6 +223,8 @@ impl MemoryCleanerApp {
     pub(crate) fn memory_monitor_failed(&mut self, cx: &mut Context<Self>) {
         self.pending_low_memory = Default::default();
         self.low_memory_monitor.take();
+        self.monitor_retry_at = Some(Instant::now() + MONITOR_RETRY_INTERVAL);
+        self.sync_memory_refresh(cx);
         self.sync_tray();
         cx.notify();
     }
@@ -229,56 +233,94 @@ impl MemoryCleanerApp {
         self.settings.auto_cleanup_enabled && !self.settings.memory_areas().is_empty()
     }
 
-    pub fn run_auto_cleanup(&mut self, source: AutoCleanupSource, cx: &mut Context<Self>) {
-        if !self.auto_cleanup_active() {
-            return;
-        }
-        if self.is_busy() {
-            if source == AutoCleanupSource::LowMemoryNotification {
-                self.pending_low_memory.defer();
-            }
-            return;
-        }
-
-        if self.refresh_memory() {
-            self.sync_tray();
-        }
-        crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
-        self.run_optimize_from(source.into(), cx);
+    pub(crate) fn memory_pressure_changed(
+        &mut self,
+        since: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_low_memory = PendingLowMemory(since);
+        self.resume_pending_low_memory(cx);
     }
 
     fn resume_pending_low_memory(&mut self, cx: &mut Context<Self>) {
-        if self
-            .pending_low_memory
-            .take_if(|| self.low_memory_monitor.as_ref().is_some_and(|m| m.is_low()))
-        {
+        self.try_low_memory_cleanup(Instant::now(), cx);
+        self.sync_memory_refresh(cx);
+    }
+
+    fn try_low_memory_cleanup(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self.pending_low_memory.ready(
+            self.is_busy(),
+            self.threshold_schedule.retry_delay(now),
+            || self.low_memory_monitor.as_ref().is_some_and(|m| m.is_low()),
+        ) {
             self.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx);
         }
     }
 
-    /// 重新评估可配置阈值触发。`above_threshold_ticks`
-    /// 在轮询间保留持续压力计数。
-    fn poll_auto_cleanup(&mut self, above_threshold_ticks: &mut u32) -> Option<AutoCleanupSource> {
-        let threshold = self.settings.auto_cleanup_threshold;
-        if self.is_busy() {
-            *above_threshold_ticks = 0;
+    fn run_auto_cleanup(&mut self, source: AutoCleanupSource, cx: &mut Context<Self>) {
+        if crate::log::debug_enabled() {
+            crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
+        }
+        self.run_optimize_from(source.into(), cx);
+    }
+
+    pub(super) fn memory_refresh_delay(&self, now: Instant) -> Option<Duration> {
+        if self.window_visible() {
+            return Some(MEMORY_REFRESH_INTERVAL);
+        }
+        if !self.auto_cleanup_active() {
             return None;
         }
+        let monitor = self
+            .monitor_retry_at
+            .map(|at| at.saturating_duration_since(now));
+        if self.is_busy() {
+            return monitor;
+        }
+        let threshold = (self.settings.auto_cleanup_threshold > 0).then(|| {
+            self.threshold_schedule
+                .until_sampling(now)
+                .max(MEMORY_REFRESH_INTERVAL)
+        });
+        let pressure = self.pending_low_memory.0.map(|_| {
+            self.threshold_schedule
+                .retry_delay(now)
+                .max(MEMORY_REFRESH_INTERVAL)
+        });
+        [monitor, threshold, pressure].into_iter().flatten().min()
+    }
 
-        if MemoryStatus::query_load().is_ok_and(|load| load >= threshold) {
-            *above_threshold_ticks = above_threshold_ticks.saturating_add(1);
-        } else {
-            *above_threshold_ticks = 0;
+    pub(super) fn poll_auto_cleanup(
+        &mut self,
+        now: Instant,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.auto_cleanup_active() {
+            return;
+        }
+        if self.monitor_retry_at.is_some_and(|at| now >= at) {
+            self.sync_low_memory_monitor();
+            self.sync_tray();
+            cx.notify();
+        }
+        self.try_low_memory_cleanup(now, cx);
+        let threshold = self.settings.auto_cleanup_threshold;
+        if self.is_busy()
+            || threshold == 0
+            || !self.threshold_schedule.until_sampling(now).is_zero()
+        {
+            return;
         }
 
-        if threshold_trigger_due(
-            *above_threshold_ticks,
-            self.threshold_schedule.remaining(Instant::now()).is_zero(),
-        ) {
-            *above_threshold_ticks = 0;
-            Some(AutoCleanupSource::Threshold)
+        // 只计入定时采样；鼠标悬停、语言切换等刷新不能推进计数。
+        let load = if visible {
+            (!self.physical.is_unavailable()).then_some(self.physical.used_percent as u32)
         } else {
-            None
+            MemoryStatus::query_load().ok()
+        };
+        if self.threshold_schedule.sample(now, load, threshold) {
+            self.run_auto_cleanup(AutoCleanupSource::Threshold, cx);
         }
     }
 
@@ -289,6 +331,7 @@ impl MemoryCleanerApp {
     }
 
     fn sync_low_memory_monitor(&mut self) {
+        self.monitor_retry_at = None;
         self.pending_low_memory = Default::default();
         self.low_memory_monitor.take();
         if !self.auto_cleanup_active() {
@@ -298,34 +341,18 @@ impl MemoryCleanerApp {
         match win32::memory_notification::MemoryNotificationMonitor::start(self.command_tx.clone())
         {
             Ok(monitor) => self.low_memory_monitor = Some(monitor),
-            Err(error) => crate::log_msg(&format!(
-                "[memory-notification] monitor start failed: {error:#}"
-            )),
+            Err(error) => {
+                self.monitor_retry_at = Some(Instant::now() + MONITOR_RETRY_INTERVAL);
+                crate::log_msg(&format!(
+                    "[memory-notification] monitor start failed: {error:#}"
+                ));
+            }
         }
     }
 
     pub(super) fn sync_threshold_cleanup_monitor(&mut self, cx: &mut Context<Self>) {
-        self.threshold_cleanup_task.take();
-        if !self.auto_cleanup_active() || self.settings.auto_cleanup_threshold == 0 {
-            return;
-        }
-
-        let mut delay = self.threshold_schedule.poll_delay(Instant::now());
-        self.threshold_cleanup_task = Some(cx.spawn(async move |this, cx| {
-            let mut above_threshold_ticks = 0;
-            loop {
-                Timer::after(delay).await;
-                let Ok(next_delay) = this.update(cx, |app, cx| {
-                    if let Some(source) = app.poll_auto_cleanup(&mut above_threshold_ticks) {
-                        app.run_auto_cleanup(source, cx);
-                    }
-                    app.threshold_schedule.poll_delay(Instant::now())
-                }) else {
-                    break;
-                };
-                delay = next_delay;
-            }
-        }));
+        self.threshold_schedule.reset_samples();
+        self.sync_memory_refresh(cx);
     }
 
     pub fn run_optimize(&mut self, cx: &mut Context<Self>) {
@@ -358,6 +385,7 @@ impl MemoryCleanerApp {
         let total = steps.len();
         let notify = self.settings.show_optimization_notifications;
         self.is_optimizing = true;
+        self.threshold_schedule.reset_samples();
         self.optimize_step = t!("button.cleanup_preparing").to_string();
         self.set_optimize_percent(0.0);
         self.optimize_status.clear();
@@ -369,8 +397,8 @@ impl MemoryCleanerApp {
         cx.spawn(async move |this, cx| {
             if notify {
                 show_toast(
-                    t!("notification.optimize_start_title").to_string(),
-                    t!("notification.optimize_start_body").to_string(),
+                    t!("notification.optimize_start_title"),
+                    t!("notification.optimize_start_body").into_owned(),
                 )
                 .await;
             }
@@ -381,27 +409,34 @@ impl MemoryCleanerApp {
                     error
                 })
                 .ok();
-            let mut completed = Vec::new();
-            let mut errors = Vec::new();
+            let mut completed = 0;
+            let mut failed = MemoryAreas::empty();
             let mut failure_details = Vec::new();
 
             for (index, step) in steps.into_iter().enumerate() {
-                let name = step.label;
                 let result = if step.area == MemoryAreas::MODIFIED_FILE_CACHE {
                     Self::run_modified_file_cache_step(this.clone(), cx, index, total).await
                 } else {
-                    Self::run_optimize_step(this.clone(), cx, name.clone(), step.run, index, total)
+                    Self::run_optimize_step(this.clone(), cx, step.area, step.run, index, total)
                         .await
                 };
                 match result {
                     Ok(()) => {
-                        completed.push(step.area);
-                        crate::log::write(&format!("[optimize] {name} succeeded"));
+                        completed += 1;
+                        if crate::log::debug_enabled() {
+                            crate::log::write(&format!(
+                                "[optimize] {} succeeded",
+                                step.area.label()
+                            ));
+                        }
                     }
                     Err(error) => {
-                        let detail = format!("{name}: {error:#}");
+                        let detail = format!("{}: {error:#}", step.area.label());
+                        if crate::log::debug_enabled() {
+                            crate::log::write(&format!("[optimize] failed: {detail}"));
+                        }
                         failure_details.push(detail);
-                        errors.push(step.area);
+                        failed.insert(step.area);
                     }
                 }
             }
@@ -439,24 +474,17 @@ impl MemoryCleanerApp {
                     if let Some(tray) = &mut app.tray {
                         tray.stop_spin();
                     }
-                    let completed = MemoryAreas::result_labels(&completed);
-                    let errors = MemoryAreas::result_labels(&errors);
-                    let completed_refs: Vec<&str> = completed.iter().map(|s| s.as_str()).collect();
-                    let errors_refs: Vec<&str> = errors.iter().map(|s| s.as_str()).collect();
-                    app.optimize_has_errors = !errors.is_empty();
-                    app.optimize_status =
-                        build_cleanup_result_message(&completed_refs, &errors_refs, "");
+                    app.optimize_has_errors = !failed.is_empty();
+                    app.optimize_status = build_cleanup_result_message(completed, failed, "");
                     app.optimize_result_timer = Some(Self::result_timer(cx, |app| {
                         app.optimize_status.clear();
                         app.optimize_has_errors = false;
                     }));
-                    let notification_status =
-                        build_cleanup_result_message(&completed_refs, &errors_refs, &effect_detail);
                     let mut history_entry = crate::settings::CleanupHistoryEntry::new(
                         source,
                         selected_areas,
-                        completed.len() as u32,
-                        errors.len() as u32,
+                        completed as u32,
+                        failure_details.len() as u32,
                         started_at.elapsed().as_millis() as u64,
                         memory_load_before,
                         memory_load_after,
@@ -465,25 +493,25 @@ impl MemoryCleanerApp {
                     );
                     history_entry.failure_details = failure_details;
                     history_entry.memory_sample_available = memory_sample_available;
-                    if app.threshold_schedule.record(started_at, &history_entry) {
-                        app.sync_threshold_cleanup_monitor(cx);
-                    }
+                    app.threshold_schedule.record(started_at, &history_entry);
+                    app.pending_low_memory.completed(started_at, completed > 0);
                     app.settings.record_cleanup(history_entry);
                     app.queue_settings_save(cx);
-                    crate::log::write(&format!("[optimize] result: {notification_status}"));
+                    // 标题、正文在同一次 GPUI 更新中翻译；后台线程只负责发送。
+                    let messages = cleanup_messages(
+                        completed,
+                        failed,
+                        &effect_detail,
+                        app.settings.show_optimization_notifications,
+                        crate::log::debug_enabled(),
+                    );
+                    if let Some(line) = messages.log_line {
+                        crate::log::write(&line);
+                    }
                     app.sync_tray();
                     cx.notify();
-                    let toast = if app.settings.show_optimization_notifications {
-                        Some(crate::messages::cleanup_toast(
-                            &completed_refs,
-                            &errors_refs,
-                            &effect_detail,
-                        ))
-                    } else {
-                        None
-                    };
                     app.resume_pending_low_memory(cx);
-                    toast
+                    messages.toast
                 })
                 .ok()
                 .flatten();
@@ -531,6 +559,7 @@ impl MemoryCleanerApp {
 
         self.icon_cache_result_timer.take();
         self.is_refreshing_icon_cache = true;
+        self.threshold_schedule.reset_samples();
         self.icon_cache_status = t!("icon_cache.refreshing").to_string();
         cx.notify();
 
@@ -558,19 +587,59 @@ impl MemoryCleanerApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{PendingLowMemory, step_delays};
+    use super::{
+        CommitStatus, Duration, Instant, MemoryStatus, PendingLowMemory, ThresholdSchedule,
+        sections_from_status, step_delays,
+    };
 
     #[test]
-    fn pending_low_memory_is_coalesced_and_rechecked_once() {
-        let mut pending = PendingLowMemory::default();
-        assert!(!pending.take_if(|| panic!("no pending signal")));
-        pending.defer();
-        pending.defer();
-        assert!(!pending.take_if(|| false));
-        assert!(!pending.take_if(|| true));
-        pending.defer();
-        assert!(pending.take_if(|| true));
-        assert!(!pending.take_if(|| true));
+    fn deferred_low_memory_survives_the_middle_band_and_a_late_completion() {
+        let started = Instant::now();
+        let low = started + Duration::from_millis(1);
+        let mut pending = PendingLowMemory(Some(low));
+        assert!(!pending.ready(true, Duration::ZERO, || true));
+        pending.completed(started, true);
+        assert!(!pending.ready(false, Duration::ZERO, || false));
+        assert!(pending.ready(false, Duration::ZERO, || true));
+        pending.completed(low, false);
+        assert!(!pending.ready(false, Duration::from_secs(1), || true));
+        assert!(pending.ready(false, Duration::ZERO, || true));
+        pending.completed(low, true);
+        assert!(!pending.ready(false, Duration::ZERO, || true));
+    }
+
+    #[test]
+    fn recovery_cancels_pending_pressure_even_if_a_cleanup_fails_later() {
+        let started = Instant::now();
+        let mut pending = PendingLowMemory(None);
+        pending.completed(started, false);
+        assert!(!pending.ready(false, Duration::ZERO, || true));
+    }
+
+    #[test]
+    fn unavailable_commit_does_not_hide_physical_usage_or_break_threshold_sampling() {
+        let status = MemoryStatus {
+            total_phys: 100,
+            avail_phys: 10,
+            memory_load: 90,
+        };
+        let (physical, commit) = sections_from_status(Some(status), None);
+        assert_eq!(physical.percent_label(), "90%");
+        assert!(commit.is_unavailable());
+        let mut schedule = ThresholdSchedule::default();
+        let now = Instant::now();
+        let load = Some(physical.used_percent as u32);
+        assert!(!schedule.sample(now, load, 80));
+        assert!(schedule.sample(now + Duration::from_secs(5), load, 80));
+        let (physical, commit) = sections_from_status(
+            None,
+            Some(CommitStatus {
+                limit: 400,
+                used: 100,
+            }),
+        );
+        assert!(physical.is_unavailable());
+        assert_eq!(commit.percent_label(), "25%");
     }
 
     #[test]

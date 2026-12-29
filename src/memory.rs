@@ -109,8 +109,30 @@ pub struct MemoryStatus {
     pub memory_load: u32,
     pub total_phys: u64,
     pub avail_phys: u64,
-    pub total_page_file: u64,
-    pub avail_page_file: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommitStatus {
+    pub limit: u64,
+    pub used: u64,
+}
+
+impl CommitStatus {
+    pub(crate) fn query() -> Result<Self> {
+        let mut performance = PERFORMANCE_INFORMATION::default();
+        unsafe {
+            GetPerformanceInfo(
+                &mut performance,
+                std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+            )
+            .context("GetPerformanceInfo failed")?;
+        }
+        let page = performance.PageSize as u64;
+        Ok(Self {
+            limit: (performance.CommitLimit as u64).saturating_mul(page),
+            used: (performance.CommitTotal as u64).saturating_mul(page),
+        })
+    }
 }
 
 impl MemoryStatus {
@@ -133,24 +155,10 @@ impl MemoryStatus {
 
     pub fn query() -> Result<Self> {
         let status = Self::physical_status()?;
-        let mut performance = PERFORMANCE_INFORMATION::default();
-        unsafe {
-            GetPerformanceInfo(
-                &mut performance,
-                std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
-            )
-            .context("GetPerformanceInfo failed")?;
-        }
-        let total_commit =
-            (performance.CommitLimit as u64).saturating_mul(performance.PageSize as u64);
-        let used_commit =
-            (performance.CommitTotal as u64).saturating_mul(performance.PageSize as u64);
         Ok(Self {
             memory_load: status.dwMemoryLoad,
             total_phys: status.ullTotalPhys,
             avail_phys: status.ullAvailPhys,
-            total_page_file: total_commit,
-            avail_page_file: total_commit.saturating_sub(used_commit),
         })
     }
 
@@ -195,8 +203,9 @@ mod tests {
         let status = MemoryStatus::query().expect("read memory status");
         assert!(status.total_phys > 0);
         assert!(status.avail_phys <= status.total_phys);
-        assert!(status.total_page_file > 0);
-        assert!(status.avail_page_file <= status.total_page_file);
+        let commit = CommitStatus::query().expect("read system commit");
+        assert!(commit.limit > 0);
+        assert!(commit.used <= commit.limit);
     }
 
     #[test]

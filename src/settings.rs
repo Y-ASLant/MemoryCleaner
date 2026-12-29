@@ -1,6 +1,9 @@
 use crate::optimize::MemoryAreas;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -78,12 +81,20 @@ impl CleanupHistoryEntry {
     }
 }
 
+/// 只在加载成功后建立。防抖快照和主窗口共享上次成功提交的应用值，不含磁盘合并结果。
+#[doc(hidden)]
+#[derive(Debug, Default, Clone)]
+pub struct SaveBaseline(Option<Arc<Mutex<Settings>>>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Runtime only. A fallback snapshot must not replace a recoverable file or change logon tasks.
+    /// 加载失败后禁止覆盖原文件及修改登录任务。
     #[serde(skip)]
     pub load_error: Option<String>,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub save_baseline: SaveBaseline,
     pub always_on_top: bool,
     /// 经最高权限登录任务静默启动到通知区域。
     pub run_at_startup: bool,
@@ -110,10 +121,20 @@ pub struct Settings {
     pub cleanup_history: Vec<CleanupHistoryEntry>,
 }
 
+// 保存时保留其他版本添加的顶层配置，不把它们带进常驻的应用快照。
+#[derive(Serialize, Deserialize)]
+struct SettingsDocument {
+    #[serde(flatten)]
+    settings: Settings,
+    #[serde(flatten)]
+    extra: toml::Table,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             load_error: None,
+            save_baseline: SaveBaseline::default(),
             always_on_top: false,
             run_at_startup: false,
             close_to_notification_area: true,
@@ -171,47 +192,69 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        let fallback = |detail: String| {
-            crate::log_msg(&format!("[settings] cannot load {detail}"));
-            Self {
-                load_error: Some(detail),
-                ..Self::default()
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let mut settings = match Self::read_config::<Self>(path) {
+            Ok(Some((_, settings))) => settings,
+            Ok(None) => Self::default(),
+            Err(error) => {
+                crate::log_msg(&format!("[settings] cannot load {error}"));
+                return Self {
+                    load_error: Some(error.to_string()),
+                    ..Self::default()
+                };
             }
-        };
-        let mut settings = match std::fs::read_to_string(&path) {
-            Ok(content)
-                if content.lines().all(|line| {
-                    let line = line.trim();
-                    line.is_empty() || line.starts_with('#')
-                }) =>
-            {
-                fallback(format!("{}:1:1", path.display()))
-            }
-            Ok(content) => match toml::from_str(&content) {
-                Ok(settings) => settings,
-                Err(e) => {
-                    // Show the location without copying any settings values into logs or UI.
-                    let mut detail = path.display().to_string();
-                    if let Some(prefix) = e.span().and_then(|span| content.get(..span.start)) {
-                        let line = prefix.matches('\n').count() + 1;
-                        let column = prefix
-                            .rsplit('\n')
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .count()
-                            + 1;
-                        detail.push_str(&format!(":{line}:{column}"));
-                    }
-                    fallback(detail)
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => fallback(format!("{} ({e})", path.display())),
         };
         settings.normalize();
+        settings.save_baseline.0 = Some(Arc::new(Mutex::new(settings.clone())));
         settings
+    }
+
+    fn read_text(path: &Path) -> io::Result<Option<String>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("{} ({error})", path.display()),
+            )),
+        }
+    }
+
+    fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<(String, T)>> {
+        let Some(raw) = Self::read_text(path)? else {
+            return Ok(None);
+        };
+        // TOML 允许空文档；不能把只剩 BOM、空白或注释的文件当作首次运行。
+        let content = raw.trim_start_matches('\u{feff}');
+        if content.lines().all(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#')
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}:1:1", path.display()),
+            ));
+        }
+        let settings = toml::from_str(content).map_err(|error| {
+            // 日志和界面只显示位置，不泄露配置内容。
+            let mut detail = path.display().to_string();
+            if let Some(prefix) = error.span().and_then(|span| content.get(..span.start)) {
+                let line = prefix.matches('\n').count() + 1;
+                let column = prefix
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                detail.push_str(&format!(":{line}:{column}"));
+            }
+            io::Error::new(io::ErrorKind::InvalidData, detail)
+        })?;
+        Ok(Some((raw, settings)))
     }
 
     fn normalize(&mut self) {
@@ -285,39 +328,155 @@ impl Settings {
         }
     }
 
-    pub fn try_save(&self) -> std::io::Result<()> {
+    pub fn try_save(&self) -> io::Result<()> {
         self.try_save_if_current(None)
     }
 
     pub(crate) fn try_save_if_current(
         &self,
-        generation: Option<(&std::sync::atomic::AtomicU32, u32)>,
-    ) -> std::io::Result<()> {
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        generation: Option<(&AtomicU32, u32)>,
+    ) -> io::Result<()> {
+        self.try_save_to(&Self::config_path(), generation)
+    }
+
+    fn try_save_to(&self, path: &Path, generation: Option<(&AtomicU32, u32)>) -> io::Result<()> {
+        static SAVE_LOCK: Mutex<()> = Mutex::new(());
         let _guard = SAVE_LOCK
             .lock()
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-        if generation.is_some_and(|(current, expected)| {
-            current.load(std::sync::atomic::Ordering::Relaxed) != expected
-        }) {
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let obsolete = || {
+            generation
+                .is_some_and(|(current, expected)| current.load(Ordering::Relaxed) != expected)
+        };
+        if obsolete() {
             return Ok(());
         }
         if self.load_error.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "settings were not loaded; repair the file and restart",
             ));
         }
-        std::fs::create_dir_all(Self::config_dir())?;
-        let content = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let final_path = Self::config_path();
-        let tmp_path = final_path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, content)?;
-        if let Err(error) = Self::replace_config_file(&tmp_path, &final_path) {
+        let baseline = self
+            .save_baseline
+            .0
+            .as_deref()
+            .map(Mutex::lock)
+            .transpose()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        // 即使启动时读取成功，保存前仍须检查文件，避免覆盖后来损坏的配置。
+        let document = Self::read_config::<SettingsDocument>(path)?;
+        let (original, content) = match document {
+            Some((raw, mut disk)) => {
+                let content = if let Some(previous) = baseline.as_deref() {
+                    if !self.merge_changes(previous, &mut disk.settings) {
+                        return Ok(());
+                    }
+                    disk.extra.remove("auto_cleanup_interval_minutes");
+                    toml::to_string_pretty(&disk)
+                } else {
+                    toml::to_string_pretty(self)
+                };
+                (Some(raw), content)
+            }
+            None => {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                (None, toml::to_string_pretty(self))
+            }
+        };
+        let content = content.map_err(io::Error::other)?;
+        let tmp_path = path.with_extension("toml.tmp");
+        let commit = || {
+            std::fs::write(&tmp_path, content)?;
+            // 写临时文件期间发生手改或排入了更新的快照时，不再替换目标文件。
+            if Self::read_text(path)? != original {
+                return Err(io::Error::other("settings changed while saving"));
+            }
+            if obsolete() {
+                return Ok(false);
+            }
+            Self::replace_config_file(&tmp_path, path)?;
+            Ok(true)
+        };
+        let result = commit();
+        if !matches!(result, Ok(true)) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(error);
+        }
+        if result? && let Some(mut previous) = baseline {
+            *previous = Self {
+                save_baseline: SaveBaseline::default(),
+                ..self.clone()
+            };
         }
         Ok(())
+    }
+
+    fn merge_changes(&self, previous: &Self, disk: &mut Self) -> bool {
+        let mut changed = false;
+        macro_rules! apply {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.$field != previous.$field {
+                    disk.$field.clone_from(&self.$field);
+                    changed = true;
+                })+
+            };
+        }
+        apply!(
+            always_on_top,
+            run_at_startup,
+            close_to_notification_area,
+            show_optimization_notifications,
+            language,
+            debug_logging,
+            cleanup_hotkey_enabled,
+            cleanup_hotkey,
+            auto_cleanup_enabled,
+            auto_cleanup_threshold,
+        );
+
+        // 界面只操作已知位；两个待机选项表示同一项选择，必须一起提交。
+        let mut mask = (previous.memory_areas ^ self.memory_areas) & MemoryAreas::all().bits();
+        if mask != 0 {
+            let standby =
+                (MemoryAreas::STANDBY_LIST | MemoryAreas::STANDBY_LIST_LOW_PRIORITY).bits();
+            if mask & standby != 0 {
+                mask |= standby;
+            }
+            disk.memory_areas = (disk.memory_areas & !mask) | (self.memory_areas & mask);
+            disk.normalize_memory_areas();
+            changed = true;
+        }
+
+        if self.excluded_processes != previous.excluded_processes {
+            disk.normalize_excluded_processes();
+            let before = &previous.excluded_processes;
+            let after = &self.excluded_processes;
+            disk.excluded_processes
+                .retain(|name| !before.contains(name) || after.contains(name));
+            disk.excluded_processes
+                .extend(after.iter().filter(|name| !before.contains(name)).cloned());
+            disk.excluded_processes.sort();
+            disk.excluded_processes.dedup();
+            changed = true;
+        }
+
+        if self.cleanup_history != previous.cleanup_history {
+            // 历史满时新增条目会挤掉最早记录，只将新增的尾段追加到磁盘历史。
+            let before = &previous.cleanup_history;
+            let after = &self.cleanup_history;
+            let retained = (0..=before.len().min(after.len()))
+                .rev()
+                .find(|&n| before.ends_with(&after[..n]))
+                .unwrap_or(0);
+            if retained == before.len() || after.len() == MAX_CLEANUP_HISTORY_ENTRIES {
+                disk.cleanup_history.extend_from_slice(&after[retained..]);
+                disk.normalize_cleanup_history();
+            } else {
+                disk.cleanup_history.clone_from(after);
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub fn memory_areas(&self) -> MemoryAreas {
@@ -352,11 +511,30 @@ mod tests {
     use crate::optimize::MemoryAreas;
 
     #[test]
-    fn obsolete_save_is_skipped_before_touching_disk() {
-        let current = std::sync::atomic::AtomicU32::new(2);
-        Settings::default()
-            .try_save_if_current(Some((&current, 1)))
-            .expect("skip obsolete save");
+    fn queued_saves_share_the_close_baseline_and_skip_obsolete_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut live = Settings::load_from(&path);
+        live.language = "zh-TW".into();
+        let queued = live.clone();
+        let generation = AtomicU32::new(1);
+        std::fs::write(&path, "language = [").unwrap();
+        assert!(queued.try_save_to(&path, Some((&generation, 1))).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "language = [");
+
+        std::fs::write(&path, "debug_logging = true").unwrap();
+        queued.try_save_to(&path, Some((&generation, 1))).unwrap();
+        let saved = Settings::load_from(&path);
+        assert_eq!(saved.language, "zh-TW");
+        assert!(saved.debug_logging);
+
+        generation.store(2, Ordering::Relaxed);
+        live.language = "auto".into();
+        live.try_save_to(&path, None).unwrap();
+        queued.try_save_to(&path, Some((&generation, 1))).unwrap();
+        let closed = Settings::load_from(&path);
+        assert_eq!(closed.language, "auto");
+        assert!(closed.debug_logging);
     }
 
     #[test]

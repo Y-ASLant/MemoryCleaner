@@ -61,7 +61,12 @@ mod tests {
             assert_eq!(rust_i18n::t!("settings.language_tw"), "繁體中文（台灣）");
             assert_eq!(list_separator(), "、");
             assert_eq!(
-                crate::messages::build_cleanup_result_message(&[], &["工作集", "待命清單"], ""),
+                crate::messages::build_cleanup_result_message(
+                    0,
+                    crate::optimize::MemoryAreas::WORKING_SET
+                        | crate::optimize::MemoryAreas::STANDBY_LIST,
+                    "",
+                ),
                 "清理失敗：工作集、待命清單"
             );
             rust_i18n::set_locale("en");

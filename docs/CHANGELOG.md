@@ -5,6 +5,15 @@
 **编写约定**（详见 `AGENTS.md` → Documentation & Changelog）：每个版本只记录相对上一 tag 的**最终差异**，不记录开发过程中的中间修改或逐步修复。
 
 
+## [Unreleased]
+
+### 变更
+
+- 配置为空、损坏或不可读时，设置中显示文件位置并暂停保存和自启同步。正常保存时保留手动修改的其他设置。
+- 按用户隔离登录自启，更新期间同步禁用托盘和设置开关。修复缺失或错误的通知标识，切换语言时清理结果使用当前语言。
+- 自动清理不再漏掉忙碌期间的低内存请求，监听失败后自动重试；占用回落时重置阈值计时，全部失败后逐步延长重试间隔。隐藏窗口时跳过清理动画等待。
+- 物理内存和提交内存可独立显示。支持较大的挂载点列表，避免重复刷写同一卷。损坏的日志仍受 2 MiB 大小限制。
+
 ## [1.3.0] - 2026-12-25
 
 ### 新增
@@ -216,6 +225,15 @@ Records Memory Cleaner releases. Format follows [Keep a Changelog](https://keepa
 **Writing rules** (see `AGENTS.md` → Documentation & Changelog): each release entry covers **only the final diff** vs the previous tag — not intermediate commits or step-by-step fixes during development.
 
 
+
+## [Unreleased]
+
+### Changed
+
+- Empty, damaged or unreadable settings now pause saving and startup synchronization and show the file location. Normal saves preserve manual edits to other settings.
+- Scope startup to the signed-in user and disable both switches during updates. Repair missing or incorrect notification IDs and use the current language for cleanup results.
+- Recheck low-memory requests received while busy, retry failed monitors, reset the threshold timer on dips and back off after complete failures. Skip animation delays when hidden.
+- Show physical and committed memory independently. Handle larger mount lists, avoid duplicate volume flushes and enforce the 2 MiB limit even on corrupt logs.
 
 ## [1.3.0] - 2026-12-25
 

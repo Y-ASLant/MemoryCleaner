@@ -38,7 +38,7 @@ The features, screenshots, configuration options, and build instructions below d
 - **Cleanup Results & History** — The result reports available-memory and physical-memory-pressure changes; the latest 7 cleanup records retain their trigger, selected/completed/failed count, duration, and before/after memory values. Use the title-bar Cleanup History button to view all records
 - **Configurable Cleanup Regions** — 7 memory regions selectable via checkboxes (Standby List and Standby List Low Priority are mutually exclusive)
 - **Automatic Cleanup** — Enable it in Window Behavior. Cleanup pauses when no areas are selected and resumes when you select one. If the Windows low-memory monitor fails, choose **Retry**. A configured usage threshold remains active.
-- **Adaptive cooldown** — Usage must reach the threshold on two consecutive checks. If two consecutive automatic cleanups neither lower the usage percentage nor increase available memory by at least 64 MiB, the threshold cooldown rises from 10 to 20 minutes, then to 40 and 60 minutes on further low-impact runs. Either improvement resets it to 10 minutes. Missing samples leave the interval unchanged. Manual cleanup and Windows low-memory notifications bypass the cooldown.
+- **Adaptive cooldown** — Usage must stay at or above the threshold for at least 5 seconds. Dips and long sampling gaps reset the timer. If two consecutive automatic cleanups neither lower the usage percentage nor increase available memory by at least 64 MiB, the threshold cooldown rises from 10 to 20 minutes, then to 40 and 60 minutes on further low-impact runs. Either improvement resets it to 10 minutes. Missing samples leave the interval unchanged. Windows low-memory notifications bypass the threshold cooldown. If all steps fail, automatic retries wait 30, 60, 120, 300 and then 600 seconds, capped at 10 minutes. Manual cleanup is never delayed.
 - **Global Hotkey** — Default `Ctrl+Alt+C` triggers cleanup; can be toggled and custom combo recorded in the Window Behavior dialog (`RegisterHotKey`); failed registrations retain the previous binding and settings and display an error
 - **System Notifications** — Windows Toast popups on cleanup start and completion (can be disabled in the Window Behavior dialog)
 - **System Tray** — Right-click menu (Optimize Memory, Show/Hide Window, Run at Startup, Automatic Cleanup, Exit); left-click shows/activates the main window; **spin animation** during cleanup (rotates 90° every 96ms to indicate activity)
@@ -47,7 +47,7 @@ The features, screenshots, configuration options, and build instructions below d
 - **Desktop Icon Cache Refresh** — Title bar refresh button; terminates and restarts Explorer to clear `IconCache.db` and related caches
 - **Custom Title Bar** — Settings, icon cache refresh, expand/collapse, minimize, close (no maximize button)
 - **Configuration Persistence** — `%APPDATA%\MemoryCleaner\settings.toml`, auto-created on first run
-- **Debug Logging** — Optional `App.log` output in the application directory; entries older than seven days are purged at most hourly, and malformed content is bounded
+- **Debug Logging** — Optional `App.log` output in the application directory. Entries older than seven days are purged at most hourly. When the log exceeds 2 MiB, the newest complete lines (about 1.5 MiB) are kept.
 - **Auto Elevation** — Detects admin privileges at startup and triggers UAC elevation if needed
 - **Single Instance** — Named mutex plus wake event; repeated launches activate the existing instance and then exit the new process
 - **Platform UI Adaptation** — Windows 11 uses default rounded corners; Windows 10 automatically switches to square buttons, cards, dialogs, etc. (build < 22000)
@@ -97,7 +97,7 @@ Collapsed by default, showing only memory cards and the cleanup button; expandin
 
 When closing the main window, if "Close to Tray" is enabled, the window hides and destroys the GPUI window handle, and the process continues running in the tray; clicking the tray icon again reopens the main window.
 
-Run-at-startup synchronization runs in the background both on launch and after setting changes, without blocking the UI. The switch is disabled while an update is pending. Each `schtasks` child wait is limited to 10 seconds; a timeout requests termination of that child. Failed updates retain the previous setting and display an error.
+Startup tasks are scoped to each Windows user and run only when that user signs in. On launch the app checks and migrates the current user's enabled legacy tasks in the background without restoring disabled or deleted tasks. Both the tray and settings switches are disabled during updates. Failed updates retain the previous setting and display an error.
 
 ### Interface Screenshots (Windows 10 / 11 Comparison)
 
@@ -143,7 +143,7 @@ Default enabled regions: Working Set, System File Cache, Standby List, Merged Pa
 
 ## Configuration
 
-Config file: `%APPDATA%\MemoryCleaner\settings.toml`. Changes are saved in the background after a 300 ms debounce; failures appear in the settings dialog. Closing or exiting synchronously saves the latest settings.
+Config file: `%APPDATA%\MemoryCleaner\settings.toml`. Changes are saved in the background after a 300 ms debounce and synchronously on close or exit. Saving preserves manual edits to other settings. If an existing file is empty, comment-only, malformed or unreadable at launch, saving and startup synchronization pause. Repair the file shown in the settings dialog and restart.
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|

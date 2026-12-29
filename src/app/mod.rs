@@ -10,12 +10,10 @@ use smol::Timer;
 use smol::channel::{Receiver, Sender};
 
 use crate::anim::{AnimatedValue, SampledAnimatedValue, TimedAnimatedValue, ease_out_cubic};
-use crate::auto_cleanup::{
-    AutoCleanupSource, AutoCleanupStatus, ThresholdSchedule, threshold_trigger_due,
-};
+use crate::auto_cleanup::{AutoCleanupSource, AutoCleanupStatus, ThresholdSchedule};
 use crate::locale;
-use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
-use crate::messages::{build_cleanup_result_message, format_cleanup_effect};
+use crate::memory::{CommitStatus, MemorySection, MemoryStatus, SystemWorkingSet};
+use crate::messages::{build_cleanup_result_message, cleanup_messages, format_cleanup_effect};
 use crate::optimize::{self, MemoryAreas};
 use crate::settings::Settings;
 use crate::tray::{Tray, TrayCommand, dispatch_command};
@@ -45,34 +43,35 @@ pub const CONTENT_PADDING: f32 = MAIN_CONTENT_PADDING;
 const SETTINGS_PANEL_VISIBLE_EPSILON: f32 = 0.01;
 const SETTINGS_EXPAND_DURATION_SECS: f32 = 0.22;
 
-fn query_sections() -> Result<(MemorySection, MemorySection)> {
-    let status = MemoryStatus::query()?;
+fn query_sections() -> (MemorySection, MemorySection) {
+    sections_from_status(MemoryStatus::query().ok(), CommitStatus::query().ok())
+}
 
-    let physical = MemorySection {
-        title: t!("memory.physical").to_string(),
-        total: status.total_phys,
-        used: status.used_phys(),
-        avail: status.avail_phys,
-        used_percent: status.memory_load as f32,
+fn sections_from_status(
+    physical: Option<MemoryStatus>,
+    commit: Option<CommitStatus>,
+) -> (MemorySection, MemorySection) {
+    let physical = match physical {
+        Some(status) => MemorySection {
+            title: t!("memory.physical").into_owned(),
+            total: status.total_phys,
+            used: status.used_phys(),
+            avail: status.avail_phys,
+            used_percent: status.memory_load as f32,
+        },
+        None => MemorySection::unavailable(&t!("memory.physical")),
     };
-
-    let virt_used = status
-        .total_page_file
-        .saturating_sub(status.avail_page_file);
-    let virt_percent = if status.total_page_file > 0 {
-        (virt_used as f64 / status.total_page_file as f64 * 100.0).round() as u32
-    } else {
-        0
+    let virtual_mem = match commit {
+        Some(status) if status.limit > 0 => MemorySection {
+            title: t!("memory.virtual").into_owned(),
+            total: status.limit,
+            used: status.used,
+            avail: status.limit.saturating_sub(status.used),
+            used_percent: (status.used as f64 / status.limit as f64 * 100.0).round() as f32,
+        },
+        _ => MemorySection::unavailable(&t!("memory.virtual")),
     };
-    let virtual_mem = MemorySection {
-        title: t!("memory.virtual").to_string(),
-        total: status.total_page_file,
-        used: virt_used,
-        avail: status.avail_page_file,
-        used_percent: virt_percent as f32,
-    };
-
-    Ok((physical, virtual_mem))
+    (physical, virtual_mem)
 }
 
 pub struct MemoryCleanerApp {
@@ -96,7 +95,7 @@ pub struct MemoryCleanerApp {
     pub settings_expanded: bool,
     window_shown: bool,
     pub(crate) threshold_schedule: ThresholdSchedule,
-    threshold_cleanup_task: Option<Task<()>>,
+    monitor_retry_at: Option<Instant>,
     tray: Option<Tray>,
     command_tx: Sender<TrayCommand>,
     pending_low_memory: optimization::PendingLowMemory,
@@ -135,13 +134,7 @@ impl MemoryCleanerApp {
             ));
         }
 
-        let (physical, virtual_mem) = query_sections().unwrap_or_else(|e| {
-            crate::log_msg(&format!("[memory] initial query failed: {e}"));
-            (
-                MemorySection::unavailable(&t!("memory.physical")),
-                MemorySection::unavailable(&t!("memory.virtual")),
-            )
-        });
+        let (physical, virtual_mem) = query_sections();
 
         let phys_percent = physical.used_percent;
         let virt_percent = virtual_mem.used_percent;
@@ -169,7 +162,7 @@ impl MemoryCleanerApp {
             settings_expanded: false,
             window_shown: !launch_hidden,
             threshold_schedule: ThresholdSchedule::default(),
-            threshold_cleanup_task: None,
+            monitor_retry_at: None,
             tray,
             command_tx,
             pending_low_memory: Default::default(),
@@ -191,7 +184,7 @@ impl MemoryCleanerApp {
         cx.set_global(AppEntityHolder(cx.entity()));
         app.attach_window(window, cx, launch_hidden);
         app.sync_cleanup_hotkey();
-        app.set_run_at_startup(app.settings.run_at_startup, cx);
+        app.sync_startup_on_launch(cx);
         app.start_background_tasks(cx, tray_rx);
 
         app

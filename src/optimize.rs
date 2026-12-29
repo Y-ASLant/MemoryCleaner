@@ -11,7 +11,6 @@ use crate::win32::nt::{
 
 pub struct PlannedStep {
     pub area: MemoryAreas,
-    pub label: String,
     pub run: OptimizeStepFn,
 }
 
@@ -53,13 +52,8 @@ impl MemoryAreas {
     }
 
     /// 返回该内存区域的本地化显示名。
-    pub fn label(self) -> String {
-        t!(self.label_key()).to_string()
-    }
-
-    /// Resolve at presentation time, even when the locale changed during cleanup.
-    pub(crate) fn result_labels(areas: &[Self]) -> Vec<String> {
-        areas.iter().map(|area| area.label()).collect()
+    pub fn label(self) -> std::borrow::Cow<'static, str> {
+        t!(self.label_key())
     }
 }
 
@@ -83,7 +77,6 @@ pub fn step_plan(areas: MemoryAreas, excluded_processes: &[String]) -> Result<St
         .copied()
         .filter(|area| areas.contains(*area))
         .map(|area| {
-            let label = area.label();
             let run: OptimizeStepFn = match area {
                 MemoryAreas::WORKING_SET => {
                     let excluded = excluded_processes.to_vec();
@@ -97,7 +90,7 @@ pub fn step_plan(areas: MemoryAreas, excluded_processes: &[String]) -> Result<St
                 MemoryAreas::MODIFIED_FILE_CACHE => Box::new(optimize_modified_file_cache),
                 _ => unreachable!("all defined MemoryAreas variants in OPTIMIZE_STEPS are covered"),
             };
-            PlannedStep { area, label, run }
+            PlannedStep { area, run }
         })
         .collect())
 }
@@ -210,12 +203,10 @@ mod tests {
         with_locale("zh-CN", || {
             let plan = step_plan(MemoryAreas::SYSTEM_FILE_CACHE, &[]).unwrap();
             rust_i18n::set_locale("zh-TW");
-            let labels = MemoryAreas::result_labels(&[plan[0].area]);
-            let (_, body) = crate::messages::cleanup_toast(&[], &[&labels[0]], "");
-            assert!(
-                body.contains(&MemoryAreas::SYSTEM_FILE_CACHE.label()),
-                "{body}"
-            );
+            let messages = crate::messages::cleanup_messages(0, plan[0].area, "", true, true);
+            let (_, body) = messages.toast.unwrap();
+            assert!(body.contains("系統檔案快取"), "{body}");
+            assert!(messages.log_line.unwrap().ends_with(&body));
         });
     }
 
@@ -229,7 +220,7 @@ mod tests {
         with_locale("zh-CN", || {
             let areas = MemoryAreas::MODIFIED_FILE_CACHE | MemoryAreas::WORKING_SET;
             let plan = step_plan(areas, &[]).expect("plan");
-            let labels: Vec<_> = plan.into_iter().map(|step| step.label).collect();
+            let labels: Vec<_> = plan.into_iter().map(|step| step.area.label()).collect();
             assert_eq!(labels, vec!["工作集", "已修改文件"]);
         });
     }
@@ -239,7 +230,7 @@ mod tests {
         with_locale("en", || {
             let areas = MemoryAreas::MODIFIED_FILE_CACHE | MemoryAreas::WORKING_SET;
             let plan = step_plan(areas, &[]).expect("plan");
-            let labels: Vec<_> = plan.into_iter().map(|step| step.label).collect();
+            let labels: Vec<_> = plan.into_iter().map(|step| step.area.label()).collect();
             assert_eq!(labels, vec!["Working Set", "Modified File Cache"]);
         });
     }

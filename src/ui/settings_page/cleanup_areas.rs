@@ -8,7 +8,7 @@ fn memory_area_checkbox(
 ) -> impl IntoElement {
     let checked = app.settings.memory_areas().contains(area);
     let mut checkbox = Checkbox::new(id)
-        .label(area.label())
+        .label(area.label().into_owned())
         .text_sm()
         .checked(checked)
         .on_click(cx.listener(move |app, enabled, _, cx| {

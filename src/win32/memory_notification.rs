@@ -43,10 +43,10 @@ enum WaitOutcome {
 
 fn wait_or_stop(notification: &MemoryNotification, stop_event: HANDLE) -> Result<WaitOutcome> {
     let result =
-        unsafe { WaitForMultipleObjects(&[notification.handle(), stop_event], false, INFINITE) };
+        unsafe { WaitForMultipleObjects(&[stop_event, notification.handle()], false, INFINITE) };
     match result.0 {
-        value if value == WAIT_OBJECT_0.0 => Ok(WaitOutcome::Notification),
-        value if value == WAIT_OBJECT_0.0 + 1 => Ok(WaitOutcome::Stop),
+        value if value == WAIT_OBJECT_0.0 => Ok(WaitOutcome::Stop),
+        value if value == WAIT_OBJECT_0.0 + 1 => Ok(WaitOutcome::Notification),
         _ => bail!("WaitForMultipleObjects returned {result:?}"),
     }
 }
@@ -115,21 +115,20 @@ fn run(
     low: &MemoryNotification,
     high: MemoryNotification,
 ) -> Result<()> {
+    let worker = thread::current().id();
     loop {
-        if wait_or_stop(low, stop_event)? == WaitOutcome::Stop {
-            return Ok(());
-        }
-        if command_tx
-            .try_send(TrayCommand::LowMemory(thread::current().id()))
-            .is_err()
-        {
-            return Ok(());
-        }
-
-        // 通知句柄为电平触发。先等高内存再重新武装低内存清理，
-        // 避免持续压力导致忙等或缓存抖动。
-        if wait_or_stop(&high, stop_event)? == WaitOutcome::Stop {
-            return Ok(());
+        // 低、高信号之间有中间区间，不能把低信号消失当成压力已解除。
+        for (signal, entering) in [(low, true), (&high, false)] {
+            if wait_or_stop(signal, stop_event)? == WaitOutcome::Stop {
+                return Ok(());
+            }
+            let since = entering.then(std::time::Instant::now);
+            if command_tx
+                .try_send(TrayCommand::MemoryPressure(worker, since))
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 }
@@ -142,6 +141,49 @@ mod tests {
     fn creates_low_and_high_memory_notifications() {
         let _low = MemoryNotification::create_low().expect("create low-memory notification");
         let _high = MemoryNotification::create_high().expect("create high-memory notification");
+    }
+
+    #[test]
+    fn native_events_deliver_recovery_and_rearm_the_next_pressure_cycle() {
+        use windows::Win32::System::Threading::ResetEvent;
+        let event = || unsafe {
+            OwnedWin32Handle::from_raw(CreateEventW(None, true, false, None).unwrap())
+        };
+        let stop = Arc::new(event());
+        let worker_stop = Arc::clone(&stop);
+        let low = Arc::new(MemoryNotification(event()));
+        let worker_low = Arc::clone(&low);
+        let high = MemoryNotification(event());
+        let high_handle = high.handle();
+        let (tx, rx) = smol::channel::unbounded();
+        let worker = thread::spawn(move || run(&tx, worker_stop.raw(), &worker_low, high));
+        let next = || {
+            smol::block_on(smol::future::race(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(2)).await;
+                None
+            }))
+        };
+        let cycle = || -> Result<()> {
+            for (signal, entering) in [
+                (low.handle(), true),
+                (high_handle, false),
+                (low.handle(), true),
+            ] {
+                unsafe { SetEvent(signal)? };
+                let message = next();
+                unsafe { ResetEvent(signal)? };
+                anyhow::ensure!(
+                    matches!(message, Some(TrayCommand::MemoryPressure(id, since))
+                    if id == worker.thread().id() && since.is_some() == entering),
+                    "missing or incorrect pressure transition"
+                );
+            }
+            Ok(())
+        };
+        let result = cycle();
+        unsafe { SetEvent(stop.raw()).unwrap() };
+        worker.join().unwrap().unwrap();
+        result.unwrap();
     }
 
     #[test]
