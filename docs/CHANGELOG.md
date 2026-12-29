@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 低内存请求不再因短暂缓解或上一轮清理完成而丢失。提交内存读数不可用时仍显示物理内存并检查清理阈值。
+- 改善任务栏指标条在混合缩放屏幕上的定位，避免查询天气组件或关闭热键时阻塞托盘。
+- 修复开始菜单快捷方式的通知标识，按用户隔离登录自启任务。
+- 挂载点较多时仍能枚举卷，同一卷的多个路径只刷写一次。损坏的日志仍受大小限制。
+
 ## [1.2.0] - 2026-12-25
 
 ### 新增
@@ -62,6 +69,13 @@
 **Memory Cleaner Lite**. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Fixed
+
+- Keep pending low-memory requests across brief recoveries and late cleanup results. Physical memory readings and threshold checks remain available when commit sampling fails.
+- Improve taskbar placement on displays with different scaling and keep the tray responsive during widget searches and hotkey shutdown.
+- Repair notification IDs on Start menu shortcuts and isolate startup tasks by Windows user.
+- Handle large mount point lists and flush each volume only once across multiple paths. Corrupt logs still respect the size limit.
 
 ## [1.2.0] - 2026-12-25
 

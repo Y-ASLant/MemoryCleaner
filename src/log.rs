@@ -5,7 +5,7 @@
 //! - 单个 `App.log` 上限 [`MAX_LOG_FILE_BYTES`]（2 MiB），超出丢弃最旧行
 
 use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -148,34 +148,53 @@ fn rewrite_log_file(path: &Path, content: &str) -> io::Result<()> {
     file.write_all(content.as_bytes())
 }
 
-fn purge_stale_entries(path: &Path, now: u64) -> io::Result<()> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Some(kept) = retained_log_content(&content, now) else {
-        return Ok(());
-    };
-    rewrite_log_file(path, &kept)
-}
-
-fn enforce_size_limit(path: &Path) -> io::Result<()> {
+fn maintain_log(path: &Path, purge_at: Option<u64>) -> io::Result<()> {
     let len = match std::fs::metadata(path) {
-        Ok(meta) => meta.len() as usize,
+        Ok(meta) => meta.len(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if len <= MAX_LOG_FILE_BYTES {
+    let oversized = len > MAX_LOG_FILE_BYTES as u64;
+    if !oversized && purge_at.is_none() {
         return Ok(());
     }
 
-    let content = std::fs::read_to_string(path)?;
-    let kept = trim_to_max_bytes(&content, TRIM_TARGET_BYTES);
-    if kept.len() == content.len() {
-        return Ok(());
+    // 多读前一个字节，区分截断行和恰好从行首开始的尾部。
+    let mut file = std::fs::File::open(path)?;
+    let count = if oversized {
+        let count = TRIM_TARGET_BYTES + 1;
+        file.seek(SeekFrom::End(-(count as i64)))?;
+        count
+    } else {
+        len as usize
+    };
+    let mut bytes = Vec::with_capacity(count);
+    file.take(count as u64).read_to_end(&mut bytes)?;
+    let start = if oversized {
+        bytes
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |i| i + 1)
+    } else {
+        0
+    };
+    // 非法字节替换成 U+FFFD 后可能变长，仍按编码后的字节数限制大小。
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let limit = if oversized || text.len() > MAX_LOG_FILE_BYTES {
+        TRIM_TARGET_BYTES
+    } else {
+        MAX_LOG_FILE_BYTES
+    };
+    let tail = trim_to_max_bytes(&text, limit);
+    if let Some(now) = purge_at
+        && let Some(kept) = retained_log_content(tail, now)
+    {
+        return rewrite_log_file(path, &kept);
     }
-    rewrite_log_file(path, kept)
+    if oversized || matches!(text, std::borrow::Cow::Owned(_)) {
+        rewrite_log_file(path, tail)?;
+    }
+    Ok(())
 }
 
 fn timestamp() -> (String, u64) {
@@ -221,7 +240,7 @@ pub fn write(msg: &str) {
     let mut succeeded = true;
     if purge_due(state.last_purge, now) {
         state.last_purge = now;
-        if let Err(error) = purge_stale_entries(&path, now) {
+        if let Err(error) = maintain_log(&path, Some(now)) {
             report_log_file_error(&error);
             succeeded = false;
         }
@@ -231,7 +250,7 @@ pub fn write(msg: &str) {
     if let Err(error) = append_log_line(&path, line.as_bytes()) {
         report_log_file_error(&error);
         succeeded = false;
-    } else if let Err(error) = enforce_size_limit(&path) {
+    } else if let Err(error) = maintain_log(&path, None) {
         report_log_file_error(&error);
         succeeded = false;
     }
@@ -303,7 +322,7 @@ mod tests {
         log.push_str(&"a".repeat(MAX_LOG_FILE_BYTES - log.len() - 1));
         log.push('\n');
         std::fs::write(&path, &log).unwrap();
-        enforce_size_limit(&path).unwrap();
+        maintain_log(&path, None).unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             MAX_LOG_FILE_BYTES as u64
@@ -312,15 +331,34 @@ mod tests {
         let newest = "[2.000] 完成\n".repeat(TRIM_TARGET_BYTES / "[2.000] 完成\n".len());
         log.push_str(&newest);
         append_log_line(&path, newest.as_bytes()).unwrap();
-        enforce_size_limit(&path).unwrap();
+        maintain_log(&path, None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), newest);
         assert_eq!(retained_log_content(&log, 2).unwrap(), newest);
         append_log_line(&path, b"next\n").unwrap();
-        enforce_size_limit(&path).unwrap();
+        maintain_log(&path, None).unwrap();
         assert_eq!(
             std::fs::metadata(path).unwrap().len(),
             (newest.len() + 5) as u64
         );
+    }
+
+    #[test]
+    fn invalid_utf8_cannot_disable_log_rotation_or_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("App.log");
+        let mut bytes = vec![0xff; MAX_LOG_FILE_BYTES];
+        bytes
+            .extend_from_slice(b"\n[1.000] obsolete\n[999999.000] bad \xff\n[999999.001] latest\n");
+        std::fs::write(&path, bytes).unwrap();
+        maintain_log(&path, None).unwrap();
+        let rotated = std::fs::read_to_string(&path).unwrap();
+        assert!(rotated.len() <= TRIM_TARGET_BYTES);
+        assert!(rotated.ends_with("[999999.001] latest\n"));
+        append_log_line(&path, b"[999999.002] incomplete \xe4\xb8").unwrap();
+        maintain_log(&path, Some(999999)).unwrap();
+        let purged = std::fs::read_to_string(&path).unwrap();
+        assert!(!purged.contains("obsolete"));
+        assert!(purged.contains("latest") && purged.contains("incomplete"));
     }
 
     #[test]

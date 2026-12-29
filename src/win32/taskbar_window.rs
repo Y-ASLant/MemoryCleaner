@@ -3,45 +3,47 @@
 //! 优先 `SetParent` 嵌进 `Shell_TrayWnd`；失败再 `TOPMOST`。
 //! 绘制：GDI 光栅化到位图，`UpdateLayeredWindow` 原子提交整帧。
 //! 不用 DirectComposition 合成交换链：那条路径要等 `Present` 翻转，被任务栏重绘打断时会露出半帧。
-//! 仅主线程调用。
+//! 窗口由主线程管理；只有 UIA 探测在专用 MTA 线程运行。
+
+mod widgets;
 
 use std::cell::{Cell, RefCell};
-use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, FARPROC, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
     CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_NORMAL,
     GdiFlush, GetDC, GetDeviceCaps, GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HDC, HFONT,
-    HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
+    HGDIOBJ, HMONITOR, LOGPIXELSY, MONITOR_DEFAULTTONEAREST, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    TextOutW,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VariantClear,
-};
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
-    UIA_AutomationIdPropertyId,
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
+    MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS, PROCESS_PER_MONITOR_DPI_AWARE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GA_PARENT,
     GetAncestor, GetWindowRect, HMENU, HWND_TOPMOST, IDC_ARROW, LoadCursorW, RegisterClassW,
     SW_SHOWNOACTIVATE, SWP_DEFERERASE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOREDRAW,
-    SWP_NOSENDCHANGING, SWP_NOZORDER, SetParent, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_NCDESTROY, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, SetParent, SetProcessDPIAware, SetWindowPos, ShowWindow,
+    ULW_ALPHA, UpdateLayeredWindow, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_NCDESTROY,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{BSTR, PCWSTR, w};
+use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR, s, w};
 
 use crate::memory::MemorySection;
 use crate::system_metrics::CpuNetworkSnapshot;
@@ -56,10 +58,6 @@ const LINE_GAP: i32 = 0;
 const GAP_FROM_NOTIFY: i32 = 2;
 /// 几何抖动阈值：过大时会盖住通知区/天气板边缘。
 const GEOMETRY_SLACK_PX: u32 = 2;
-/// UIA 结果 TTL；开关天气靠 TaskbarDa 即时失效，不靠这条。
-const WIDGETS_UIA_TTL: Duration = Duration::from_millis(500);
-/// TaskbarDa 开但 UIA 失败时，右侧天气板预留（96dpi 逻辑像素）。
-const WIDGETS_FALLBACK_WIDTH_96: i32 = 180;
 const THEME_RECHECK: Duration = Duration::from_secs(5);
 /// 固定尺寸时，文字更新不触发 FindWindow/UIA。
 const GEOMETRY_RECHECK: Duration = Duration::from_secs(2);
@@ -76,26 +74,10 @@ const SLOT_CPU: &str = "CPU: 100%";
 const SLOT_RAM: &str = "RAM: 100%";
 
 thread_local! {
-    // DestroyWindow / COM 可同步重入窗口过程。句柄只在这里持有，销毁时立即失效，
+    // DestroyWindow 可同步重入窗口过程。句柄只在这里持有，销毁时立即失效，
     // 不借用 STATE，也不靠 IsWindow 判断已复用的 HWND。
     static SURFACE: Cell<Option<HWND>> = const { Cell::new(None) };
     static STATE: RefCell<Option<TaskbarWindowState>> = const { RefCell::new(None) };
-    static WIDGETS_CACHE: RefCell<WidgetsBoardCache> = const {
-        RefCell::new(WidgetsBoardCache {
-            checked_at: None,
-            notify_left: i32::MIN,
-            widgets_shown: false,
-            board_left: None,
-        })
-    };
-}
-
-struct WidgetsBoardCache {
-    checked_at: Option<Instant>,
-    /// 缓存键：通知区左缘 + TaskbarDa。
-    notify_left: i32,
-    widgets_shown: bool,
-    board_left: Option<i32>,
 }
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
@@ -103,6 +85,7 @@ static FONT_LOADED: OnceLock<bool> = OnceLock::new();
 
 struct TaskbarWindowState {
     taskbar: Option<HWND>,
+    widgets: widgets::Widgets,
     enabled: bool,
     /// 已 SetParent 到任务栏（TM 路径）。
     embedded: bool,
@@ -165,6 +148,7 @@ fn new_state(font_point_size: u32, taskbar: Option<HWND>) -> anyhow::Result<Task
     })?;
     Ok(TaskbarWindowState {
         taskbar: None,
+        widgets: widgets::Widgets::default(),
         enabled: true,
         embedded: false,
         up,
@@ -226,9 +210,32 @@ pub fn set_enabled(enabled: bool) {
             state.geom_checked_at = Instant::now();
             relocate_and_paint(state, find_taskbar(), true);
         } else {
+            state.widgets.invalidate();
             destroy_surface();
         }
     });
+}
+
+fn replace_font(state: &mut TaskbarWindowState, dpi: i32, point_size: i32) -> bool {
+    let Ok(font) = create_font(dpi, point_size) else {
+        return false;
+    };
+    let Ok((width, height)) = measure_grid(font, &state.up, &state.down, &state.cpu, &state.ram)
+    else {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+        return false;
+    };
+    unsafe {
+        let _ = DeleteObject(state.font.into());
+    }
+    state.font = font;
+    state.font_point_size = point_size;
+    state.dpi = dpi;
+    state.width = width;
+    state.height = height;
+    true
 }
 
 /// 更新任务栏字体磅值（settings.toml）；与当前相同则 noop。
@@ -239,23 +246,11 @@ pub fn set_font_point_size(font_point_size: u32) {
         let Some(state) = guard.as_mut() else {
             return;
         };
-        if state.font_point_size == font_point_size {
-            return;
-        }
-        let Ok(font) = create_font(state.dpi, font_point_size) else {
-            return;
-        };
-        unsafe {
-            let _ = DeleteObject(state.font.into());
-        }
-        state.font = font;
-        state.font_point_size = font_point_size;
-        if let Ok((w, h)) = measure_grid(state.font, &state.up, &state.down, &state.cpu, &state.ram)
+        if state.font_point_size != font_point_size
+            && replace_font(state, state.dpi, font_point_size)
+            && state.enabled
+            && SURFACE.get().is_some()
         {
-            state.width = w;
-            state.height = h;
-        }
-        if state.enabled && SURFACE.get().is_some() {
             relocate_and_paint(state, find_taskbar(), true);
         }
     });
@@ -272,30 +267,7 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
         }
 
         let old_size = (state.width, state.height);
-        let due = geometry_due(state.geom_checked_at.elapsed());
-        let taskbar = if due { find_taskbar() } else { state.taskbar };
-        let dpi = if due {
-            taskbar.map(window_dpi).unwrap_or(state.dpi)
-        } else {
-            state.dpi
-        };
-        let mut font_changed = false;
-        if dpi != state.dpi
-            && let Ok(font) = create_font(dpi, state.font_point_size)
-        {
-            state.dpi = dpi;
-            font_changed = true;
-            unsafe {
-                let _ = DeleteObject(state.font.into());
-            }
-            state.font = font;
-            if let Ok((w, h)) =
-                measure_grid(state.font, &state.up, &state.down, &state.cpu, &state.ram)
-            {
-                state.width = w;
-                state.height = h;
-            }
-        }
+        let due = state.widgets.poll() || geometry_due(state.geom_checked_at.elapsed());
 
         let up = cell_up(&cpu_network.upload_label());
         let down = cell_down(&cpu_network.download_label());
@@ -336,10 +308,10 @@ pub fn update(physical: &MemorySection, cpu_network: &CpuNetworkSnapshot) {
             }
         }
 
-        let content_changed = text_changed || theme_changed || font_changed;
+        let content_changed = text_changed || theme_changed;
         if due {
             state.geom_checked_at = Instant::now();
-            relocate_and_paint(state, taskbar, content_changed);
+            relocate_and_paint(state, find_taskbar(), content_changed);
         } else if let Some(hwnd) = SURFACE.get() {
             if old_size != (state.width, state.height) {
                 relocate_and_paint(state, find_taskbar(), true);
@@ -379,20 +351,13 @@ fn relocate_and_paint(
     let Some(taskbar) = taskbar else {
         destroy_surface();
         state.taskbar = None;
+        state.widgets.invalidate();
         return;
     };
     if state.taskbar != Some(taskbar) {
         destroy_surface();
         state.taskbar = Some(taskbar);
-        WIDGETS_CACHE.with_borrow_mut(|cache| cache.checked_at = None);
     }
-    let Some((screen_x, screen_y, width, height)) =
-        compute_screen_placement(taskbar, state.width, state.height)
-    else {
-        destroy_surface();
-        return;
-    };
-
     if let Some(hwnd) = SURFACE.get()
         && state.embedded
         && unsafe { GetAncestor(hwnd, GA_PARENT) } != taskbar
@@ -400,6 +365,19 @@ fn relocate_and_paint(
         destroy_surface();
     }
     let fresh = SURFACE.get().is_none();
+    if fresh {
+        state.widgets.invalidate();
+    }
+    // 包括停用期间移动任务栏、Explorer 重启等不经过常规定时刷新的路径。
+    let dpi = window_dpi(taskbar);
+    let font_changed = dpi != state.dpi && replace_font(state, dpi, state.font_point_size);
+    let Some((screen_x, screen_y, width, height)) =
+        compute_screen_placement(taskbar, state.width, state.height, dpi, &mut state.widgets)
+    else {
+        state.widgets.invalidate();
+        destroy_surface();
+        return;
+    };
     let hwnd = if let Some(hwnd) = SURFACE.get() {
         hwnd
     } else {
@@ -427,7 +405,7 @@ fn relocate_and_paint(
         || position_changed(state.pos_y, screen_y)
         || state.surface_size != (width, height);
 
-    if !geometry_changed && !content_changed {
+    if !geometry_changed && !content_changed && !font_changed {
         return;
     }
 
@@ -490,36 +468,46 @@ fn compute_screen_placement(
     taskbar: HWND,
     width: i32,
     height: i32,
+    dpi: i32,
+    widgets: &mut widgets::Widgets,
 ) -> Option<(i32, i32, i32, i32)> {
     let mut bar = RECT::default();
     unsafe { GetWindowRect(taskbar, &mut bar) }.ok()?;
-    let bar_w = bar.right - bar.left;
-    let bar_h = bar.bottom - bar.top;
-    if bar_w <= 0 || bar_h <= 0 {
+    if bar.right <= bar.left || bar.bottom <= bar.top {
         return None;
     }
-    let horizontal = bar_w >= bar_h;
-
-    let height = height.min(bar_h.max(1));
-    let width = width.min(bar_w.max(1));
-
     let notify = find_notify(taskbar).and_then(|hwnd| {
         let mut nr = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut nr) }.ok()?;
         Some(nr)
     });
+    let widgets_left =
+        if bar.right - bar.left >= bar.bottom - bar.top && taskbar_widgets_btn_shown() {
+            widgets.left(taskbar, bar, notify.map_or(bar.right, |nr| nr.left), dpi)
+        } else {
+            widgets.invalidate();
+            None
+        };
+    Some(place_strip(bar, notify, widgets_left, width, height))
+}
 
-    let (mut x, mut y) = if horizontal {
-        let notify_left = notify.map(|nr| nr.left);
-        let right_limit = [
-            Some(bar.right),
-            notify_left,
-            right_side_widgets_left(taskbar, &bar, notify_left),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(bar.right);
+fn place_strip(
+    bar: RECT,
+    notify: Option<RECT>,
+    widgets_left: Option<i32>,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let bar_w = bar.right - bar.left;
+    let bar_h = bar.bottom - bar.top;
+    let height = height.min(bar_h);
+    let width = width.min(bar_w);
+
+    let (mut x, mut y) = if bar_w >= bar_h {
+        let right_limit = bar
+            .right
+            .min(notify.map_or(bar.right, |nr| nr.left))
+            .min(widgets_left.unwrap_or(bar.right));
         let x = (right_limit - width - GAP_FROM_NOTIFY).max(bar.left + GAP_FROM_NOTIFY);
         let y = bar.top + (bar_h - height).max(0) / 2;
         (x, y)
@@ -536,82 +524,7 @@ fn compute_screen_placement(
 
     x = x.clamp(bar.left, (bar.right - width).max(bar.left));
     y = y.clamp(bar.top, (bar.bottom - height).max(bar.top));
-    Some((x, y, width, height))
-}
-
-/// 右侧天气/小组件板左缘。XAML 无 HWND，走 UIA。
-/// `TaskbarDa` 每次热路径读取（注册表便宜）；开/关立即失效。UIA 矩形 500ms 刷新。
-fn right_side_widgets_left(taskbar: HWND, bar: &RECT, notify_left: Option<i32>) -> Option<i32> {
-    let notify_left = notify_left.unwrap_or(bar.right);
-    let widgets_shown = taskbar_widgets_btn_shown();
-
-    WIDGETS_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let same_key = cache.notify_left == notify_left && cache.widgets_shown == widgets_shown;
-        let fresh = same_key
-            && cache
-                .checked_at
-                .is_some_and(|t| t.elapsed() < WIDGETS_UIA_TTL);
-        if fresh {
-            return cache.board_left;
-        }
-
-        let board_left = if !widgets_shown {
-            None
-        } else {
-            match probe_widgets_board(taskbar, bar, notify_left) {
-                WidgetsBoard::Right(left) => Some(left),
-                WidgetsBoard::Absent => None,
-                // UIA 失败才按 DPI 预留；左侧入口是 Absent，不挤右锚。
-                WidgetsBoard::Unavailable => {
-                    let dpi = window_dpi(taskbar);
-                    let reserve = (WIDGETS_FALLBACK_WIDTH_96 * dpi.max(96) + 48) / 96;
-                    Some(notify_left - reserve)
-                }
-            }
-        };
-
-        cache.checked_at = Some(Instant::now());
-        cache.notify_left = notify_left;
-        cache.widgets_shown = widgets_shown;
-        cache.board_left = board_left;
-        board_left
-    })
-}
-
-#[derive(Clone, Copy)]
-enum WidgetsBoard {
-    /// 右半侧/贴通知区，右锚止于此。
-    Right(i32),
-    /// 关闭或仅左侧入口。
-    Absent,
-    /// COM/UIA 不可用。
-    Unavailable,
-}
-
-fn probe_widgets_board(taskbar: HWND, bar: &RECT, notify_left: i32) -> WidgetsBoard {
-    let Ok(board) = crate::win32::com::ComApartment::run(|| {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
-        let root = unsafe { uia.ElementFromHandle(taskbar)? };
-        let condition = automation_id_condition(&uia, "WidgetsButton")?;
-        let Ok(found) = (unsafe { root.FindFirst(TreeScope_Descendants, &condition) }) else {
-            return Ok(WidgetsBoard::Absent);
-        };
-        let rect = unsafe { found.CurrentBoundingRectangle()? };
-        if rect.right - rect.left <= 2 || rect.bottom - rect.top <= 2 {
-            return Ok(WidgetsBoard::Absent);
-        }
-        // 左半侧是开始旁入口，右锚不避让。
-        let mid = bar.left + (bar.right - bar.left) / 2;
-        if rect.left < mid && rect.right < notify_left - 8 {
-            return Ok(WidgetsBoard::Absent);
-        }
-        Ok(WidgetsBoard::Right(rect.left))
-    }) else {
-        return WidgetsBoard::Unavailable;
-    };
-    board
+    (x, y, width, height)
 }
 
 fn taskbar_widgets_btn_shown() -> bool {
@@ -620,30 +533,6 @@ fn taskbar_widgets_btn_shown() -> bool {
         "TaskbarDa",
     )
     .is_some_and(|v| v != 0)
-}
-
-fn automation_id_condition(
-    uia: &IUIAutomation,
-    automation_id: &str,
-) -> windows::core::Result<IUIAutomationCondition> {
-    let mut value = VARIANT {
-        Anonymous: VARIANT_0 {
-            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
-                vt: VT_BSTR,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 {
-                    bstrVal: ManuallyDrop::new(BSTR::from(automation_id)),
-                },
-            }),
-        },
-    };
-    let condition = unsafe { uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &value) };
-    unsafe {
-        let _ = VariantClear(&mut value);
-    }
-    condition
 }
 
 fn ensure_font_loaded() {
@@ -719,7 +608,83 @@ fn find_notify(taskbar: HWND) -> Option<HWND> {
     unsafe { FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), None).ok() }
 }
 
+// Windows 8 没有以下 8.1/10 导出，不能让加载器静态绑定这些符号。
+fn user32_proc(name: PCSTR) -> FARPROC {
+    // 本程序静态链接 user32，函数指针在整个进程中有效。
+    let user32 = unsafe { GetModuleHandleW(w!("user32.dll")) }.ok()?;
+    unsafe { GetProcAddress(user32, name) }
+}
+
+type RawProc = unsafe extern "system" fn() -> isize;
+type SetAwareness = unsafe extern "system" fn(PROCESS_DPI_AWARENESS) -> HRESULT;
+type MonitorDpi =
+    unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut u32, *mut u32) -> HRESULT;
+
+struct ShcoreDpi {
+    set_awareness: SetAwareness,
+    monitor_dpi: MonitorDpi,
+}
+
+static SHCORE_DPI: LazyLock<Option<ShcoreDpi>> = LazyLock::new(|| {
+    let module =
+        unsafe { LoadLibraryExW(w!("shcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()?;
+    let set = unsafe { GetProcAddress(module, s!("SetProcessDpiAwareness")) };
+    let get = unsafe { GetProcAddress(module, s!("GetDpiForMonitor")) };
+    let (Some(set), Some(get)) = (set, get) else {
+        unsafe {
+            let _ = FreeLibrary(module);
+        }
+        return None;
+    };
+    // 签名对应上述两个 SDK 导出；保留一次模块引用，生命周期与缓存相同。
+    Some(ShcoreDpi {
+        set_awareness: unsafe { std::mem::transmute::<RawProc, SetAwareness>(set) },
+        monitor_dpi: unsafe { std::mem::transmute::<RawProc, MonitorDpi>(get) },
+    })
+});
+
+/// 须在首个窗口创建前设置，使窗口定位、GetWindowRect 和 UIA 都使用物理屏幕坐标。
+pub fn init_process_dpi_awareness() {
+    if let Some(proc) = user32_proc(s!("SetProcessDpiAwarenessContext")) {
+        let set: unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL =
+            unsafe { std::mem::transmute(proc) };
+        if unsafe { set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.as_bool() {
+            return;
+        }
+    }
+    if let Some(api) = SHCORE_DPI.as_ref()
+        && unsafe { (api.set_awareness)(PROCESS_PER_MONITOR_DPI_AWARE) }.is_ok()
+    {
+        return;
+    }
+    // Windows 8 只支持系统 DPI。
+    unsafe {
+        let _ = SetProcessDPIAware();
+    }
+}
+
 fn window_dpi(hwnd: HWND) -> i32 {
+    type WindowDpi = unsafe extern "system" fn(HWND) -> u32;
+    static GET: LazyLock<Option<WindowDpi>> = LazyLock::new(|| {
+        let proc = user32_proc(s!("GetDpiForWindow"))?;
+        Some(unsafe { std::mem::transmute::<RawProc, WindowDpi>(proc) })
+    });
+    if !hwnd.is_invalid() {
+        if let Some(get) = *GET {
+            let dpi = unsafe { get(hwnd) };
+            if dpi != 0 {
+                return dpi as i32;
+            }
+        } else if let Some(api) = SHCORE_DPI.as_ref() {
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let (mut x, mut y) = (0, 0);
+            if unsafe { (api.monitor_dpi)(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok()
+                && y != 0
+            {
+                return y as i32;
+            }
+        }
+    }
     unsafe {
         let hdc = GetDC(Some(hwnd));
         if hdc.is_invalid() {
@@ -970,15 +935,12 @@ fn present_layered(state: &TaskbarWindowState, hwnd: HWND) -> bool {
             return false;
         };
         let old_font = SelectObject(mem, state.font.into());
-        let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+        let count = w as usize * h as usize;
         let light_text = state.light_text;
-        if light_text {
-            px.fill(0);
-            let _ = SetTextColor(mem, COLORREF(0x00FF_FFFF));
-        } else {
-            px.fill(0x00FF_FFFF);
-            let _ = SetTextColor(mem, COLORREF(0x0000_0000));
-        }
+        // GDI 持有位图的写入路径，绘制期间不保留 Rust 切片。第 4 字节稍后重算。
+        bits.cast::<u32>()
+            .write_bytes(if light_text { 0 } else { 0xff }, count);
+        let _ = SetTextColor(mem, COLORREF(if light_text { 0x00FF_FFFF } else { 0 }));
         let _ = SetBkMode(mem, TRANSPARENT);
         let layout = rows(mem);
         let shift = (h - layout.height) / 2;
@@ -995,26 +957,11 @@ fn present_layered(state: &TaskbarWindowState, hwnd: HWND) -> bool {
         draw_line(mem, &state.cpu, x_right, y0);
         draw_line(mem, &state.down, x_left, y1);
         draw_line(mem, &state.ram, x_right, y1);
-        // Finish batched text drawing before reading DIB pixels on the CPU.
-        let _ = GdiFlush();
-        for pixel in px.iter_mut() {
-            let v = *pixel;
-            let b = v & 0xFF;
-            let g = (v >> 8) & 0xFF;
-            let r = (v >> 16) & 0xFF;
-            let raw = if light_text {
-                r.max(g).max(b)
-            } else {
-                255 - (r * 30 + g * 59 + b * 11) / 100
-            };
-            let a = deepen_coverage(raw);
-            *pixel = if a < 2 {
-                0
-            } else if light_text {
-                premult_bgra(255, 255, 255, a)
-            } else {
-                premult_bgra(0, 0, 0, a)
-            };
+        let flushed = GdiFlush().as_bool();
+        if flushed {
+            // 32bpp DIB 各行无需额外填充。同步后独占访问，切片在提交给 GDI 前失效。
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), count);
+            apply_coverage(pixels, light_text);
         }
         let size = SIZE { cx: w, cy: h };
         let src = POINT { x: 0, y: 0 };
@@ -1024,7 +971,8 @@ fn present_layered(state: &TaskbarWindowState, hwnd: HWND) -> bool {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let presented = SURFACE.get() == Some(hwnd)
+        let presented = flushed
+            && SURFACE.get() == Some(hwnd)
             && UpdateLayeredWindow(
                 hwnd,
                 None,
@@ -1042,6 +990,28 @@ fn present_layered(state: &TaskbarWindowState, hwnd: HWND) -> bool {
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem);
         presented
+    }
+}
+
+fn apply_coverage(pixels: &mut [u32], light_text: bool) {
+    for pixel in pixels {
+        let v = *pixel;
+        let b = v & 0xFF;
+        let g = (v >> 8) & 0xFF;
+        let r = (v >> 16) & 0xFF;
+        let raw = if light_text {
+            r.max(g).max(b)
+        } else {
+            255 - (r * 30 + g * 59 + b * 11) / 100
+        };
+        let a = deepen_coverage(raw);
+        *pixel = if a < 2 {
+            0
+        } else if light_text {
+            premult_bgra(255, 255, 255, a)
+        } else {
+            premult_bgra(0, 0, 0, a)
+        };
     }
 }
 
@@ -1113,6 +1083,50 @@ mod tests {
         assert!(!geometry_due(Duration::ZERO));
         assert!(!geometry_due(GEOMETRY_RECHECK - Duration::from_nanos(1)));
         assert!(geometry_due(GEOMETRY_RECHECK));
+    }
+
+    #[test]
+    fn strip_uses_physical_edges_across_monitors() {
+        let bar = RECT {
+            left: 1920,
+            top: 1548,
+            right: 4800,
+            bottom: 1620,
+        };
+        let notify = RECT { left: 4500, ..bar };
+        assert_eq!(font_height_px(144, 10), -20);
+        assert_eq!(
+            place_strip(bar, Some(notify), Some(4250), 360, 48),
+            (3888, 1560, 360, 48)
+        );
+        assert_eq!(
+            place_strip(bar, Some(notify), None, 360, 48),
+            (4138, 1560, 360, 48)
+        );
+        let vertical = RECT {
+            left: -1920,
+            top: -300,
+            right: -1872,
+            bottom: 780,
+        };
+        let tray = RECT {
+            top: 670,
+            ..vertical
+        };
+        assert_eq!(
+            place_strip(vertical, Some(tray), None, 240, 32),
+            (-1920, 636, 48, 32)
+        );
+    }
+
+    #[test]
+    fn both_dib_backgrounds_become_transparent_after_rasterization() {
+        let mut pixels = [0, 0x00ff_ffff];
+        apply_coverage(&mut pixels, true);
+        assert_eq!(pixels, [0, 0xffff_ffff]);
+        let mut pixels = [0xffff_ffff, 0];
+        apply_coverage(&mut pixels, false);
+        assert_eq!(pixels, [0, 0xff00_0000]);
     }
 
     #[test]
@@ -1341,8 +1355,9 @@ mod tests {
                 CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).expect("dib");
             let selected = SelectedBitmap::new(mem, dib).unwrap();
             let _ = SelectObject(mem, font.into());
-            let px = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
-            px.fill(0);
+            assert!(!bits.is_null());
+            let count = w as usize * h as usize;
+            bits.cast::<u32>().write_bytes(0, count);
             let _ = SetTextColor(mem, COLORREF(0x00FF_FFFF));
             let _ = SetBkMode(mem, TRANSPARENT);
             draw_line(mem, "↑: 12.3 MB/s", PAD_X, layout.y0);
@@ -1350,6 +1365,7 @@ mod tests {
             draw_line(mem, "↓: 12.3 MB/s", PAD_X, layout.y1);
             draw_line(mem, "RAM: 50%", 200, layout.y1);
             assert!(GdiFlush().as_bool());
+            let px = std::slice::from_raw_parts(bits.cast::<u32>(), count);
             let mut min_y = h;
             let mut max_y = -1;
             let mut weight = 0i64;

@@ -1,29 +1,28 @@
-use std::sync::{Mutex, OnceLock};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostQuitMessage, PostThreadMessageW, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_DESTROY, WM_HOTKEY, WNDCLASSW,
+    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    WM_HOTKEY, WM_QUIT,
 };
 
 use crate::tray::{CommandTx, TrayCommand};
 
 const HOTKEY_ID_OPTIMIZE: i32 = 1;
-const WM_APP_SHUTDOWN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_USER + 1;
+const SHUTDOWN_TIMEOUT_MS: u32 = 1_000;
 
 static COMMAND_TX: OnceLock<CommandTx> = OnceLock::new();
 static SERVICE: Mutex<HotkeyService> = Mutex::new(HotkeyService { worker: None });
-static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 /// 解析后的全局热键组合，供 `RegisterHotKey` 使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,20 +140,55 @@ fn parse_virtual_key(key: &str) -> Option<VIRTUAL_KEY> {
     Some(VIRTUAL_KEY(normalize_key_token(key)? as u16))
 }
 
+struct StopEvent {
+    handle: OwnedHandle,
+    requested: AtomicBool,
+}
+
+impl StopEvent {
+    fn new() -> Result<Self> {
+        let event = unsafe { CreateEventW(None, true, false, None) }
+            .context("failed to create hotkey stop event")?;
+        Ok(Self {
+            // CreateEventW 成功后返回的新句柄由 OwnedHandle 唯一持有。
+            handle: unsafe { OwnedHandle::from_raw_handle(event.0) },
+            requested: AtomicBool::new(false),
+        })
+    }
+
+    fn signal(&self) -> Result<()> {
+        // 即使唤醒失败，下一条热键消息也只能使线程退出，不能触发清理。
+        self.requested.store(true, Ordering::Release);
+        unsafe { SetEvent(HANDLE(self.handle.as_raw_handle())) }
+            .context("failed to signal hotkey stop event")
+    }
+}
+
 struct HotkeyWorker {
     binding: HotkeyBinding,
-    thread_id: u32,
-    join_handle: Option<JoinHandle<()>>,
+    stop: Arc<StopEvent>,
+    thread: JoinHandle<()>,
 }
 
 impl Drop for HotkeyWorker {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_APP_SHUTDOWN, WPARAM(0), LPARAM(0));
+        // 超时后由监听线程继续持有事件，避免关闭仍在等待中的句柄。
+        if let Err(error) = self
+            .stop
+            .signal()
+            .and_then(|()| wait_for_exit(&self.thread))
+        {
+            crate::log_msg(&format!("[hotkey] shutdown failed: {error:#}"));
         }
-        if let Some(join_handle) = self.join_handle.take() {
-            let _ = join_handle.join();
-        }
+    }
+}
+
+fn wait_for_exit(thread: &JoinHandle<()>) -> Result<()> {
+    let handle = HANDLE(thread.as_raw_handle());
+    match unsafe { WaitForSingleObject(handle, SHUTDOWN_TIMEOUT_MS) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => bail!("hotkey listener shutdown timed out"),
+        _ => Err(std::io::Error::last_os_error()).context("failed to wait for hotkey listener"),
     }
 }
 
@@ -187,48 +221,47 @@ impl HotkeyService {
 }
 
 fn spawn_hotkey_worker(binding: HotkeyBinding) -> Result<HotkeyWorker> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32>>(1);
+    let stop = Arc::new(StopEvent::new()?);
+    let worker_stop = Arc::clone(&stop);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
 
-    let join_handle = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("hotkey-listener".into())
         .spawn(move || {
-            let thread_id = unsafe { GetCurrentThreadId() };
-            let setup = run_hotkey_setup(binding);
-            let _ = ready_tx.send(
-                setup
-                    .as_ref()
-                    .map(|_| thread_id)
-                    .map_err(|e| anyhow::anyhow!("{e:#}")),
-            );
-
-            let Ok(hwnd) = setup else {
-                return;
+            // 不指定窗口时，WM_HOTKEY 直接投递到注册线程的队列。
+            let registration = unsafe {
+                RegisterHotKey(
+                    None,
+                    HOTKEY_ID_OPTIMIZE,
+                    binding.modifiers,
+                    u32::from(binding.virtual_key.0),
+                )
             };
+            if let Err(error) = registration {
+                let _ = ready_tx.send(Err(error));
+                return;
+            }
 
-            unsafe {
-                message_loop();
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_OPTIMIZE);
-                let _ = DestroyWindow(hwnd);
+            if ready_tx.send(Ok(())).is_ok()
+                && let Err(error) = message_loop(&worker_stop)
+            {
+                crate::log_msg(&format!("[hotkey] listener failed: {error:#}"));
+            }
+            if let Err(error) = unsafe { UnregisterHotKey(None, HOTKEY_ID_OPTIMIZE) } {
+                crate::log_msg(&format!("[hotkey] unregister failed: {error}"));
             }
         })
         .context("failed to spawn hotkey listener thread")?;
 
-    let thread_id = match ready_rx
+    ready_rx
         .recv()
-        .context("hotkey listener exited before registration completed")
-        .and_then(|result| result)
-    {
-        Ok(thread_id) => thread_id,
-        Err(error) => {
-            let _ = join_handle.join();
-            return Err(error);
-        }
-    };
+        .context("hotkey listener exited before registration completed")?
+        .context("RegisterHotKey failed")?;
 
     Ok(HotkeyWorker {
         binding,
-        thread_id,
-        join_handle: Some(join_handle),
+        stop,
+        thread,
     })
 }
 
@@ -247,116 +280,77 @@ pub fn sync(chord: Option<&str>) -> Result<()> {
         .apply(chord)
 }
 
-fn run_hotkey_setup(binding: HotkeyBinding) -> Result<HWND> {
-    unsafe {
-        register_hotkey_window_class()?;
-
-        let hwnd = create_message_window()?;
-        if let Err(error) = RegisterHotKey(
-            Some(hwnd),
-            HOTKEY_ID_OPTIMIZE,
-            binding.modifiers,
-            binding.virtual_key.0 as u32,
-        ) {
-            let _ = DestroyWindow(hwnd);
-            return Err(error).context("RegisterHotKey failed");
-        }
-
-        Ok(hwnd)
-    }
-}
-
-unsafe fn register_hotkey_window_class() -> Result<()> {
-    if CLASS_REGISTERED.get().is_some() {
-        return Ok(());
-    }
-
-    let instance = unsafe { GetModuleHandleW(None).context("GetModuleHandleW failed")? };
-    let class_name = windows::core::w!("MemoryCleanerLiteHotkey");
-
-    let wnd_class = WNDCLASSW {
-        lpfnWndProc: Some(hotkey_wnd_proc),
-        hInstance: HINSTANCE(instance.0),
-        lpszClassName: class_name,
-        ..Default::default()
-    };
-
-    let atom = unsafe { RegisterClassW(&wnd_class) };
-    if atom == 0 {
-        bail!("RegisterClassW failed");
-    }
-
-    let _ = CLASS_REGISTERED.set(());
-    Ok(())
-}
-
-unsafe fn create_message_window() -> Result<HWND> {
-    let instance = unsafe { GetModuleHandleW(None).context("GetModuleHandleW failed")? };
-    let class_name = windows::core::w!("MemoryCleanerLiteHotkey");
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            class_name,
-            windows::core::w!("MemoryCleanerLiteHotkey"),
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            Some(HINSTANCE(instance.0)),
-            None,
-        )
-    }
-    .context("CreateWindowExW failed")?;
-
-    Ok(hwnd)
-}
-
-unsafe extern "system" fn hotkey_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_HOTKEY if wparam.0 == HOTKEY_ID_OPTIMIZE as usize => {
-            if let Some(tx) = COMMAND_TX.get() {
-                let _ = tx.send(TrayCommand::Optimize);
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe {
-                PostQuitMessage(0);
-            }
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-unsafe fn message_loop() {
+fn message_loop(stop: &StopEvent) -> Result<()> {
+    let handles = [HANDLE(stop.handle.as_raw_handle())];
     let mut msg = MSG::default();
     loop {
-        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
-            break;
+        // 停止事件排在消息之前。每次只取一条，防止消息持续涌入时饿死停止请求。
+        let wake = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if wake == WAIT_OBJECT_0 || stop.requested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if wake.0 != WAIT_OBJECT_0.0 + 1 {
+            return Err(std::io::Error::last_os_error()).context("hotkey message wait failed");
         }
 
-        if msg.message == WM_APP_SHUTDOWN {
-            break;
+        if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            continue;
         }
-
-        let _ = unsafe { TranslateMessage(&msg) };
-        unsafe { DispatchMessageW(&msg) };
+        if stop.requested.load(Ordering::Acquire) || msg.message == WM_QUIT {
+            return Ok(());
+        }
+        if msg.message == WM_HOTKEY
+            && msg.wParam.0 == HOTKEY_ID_OPTIMIZE as usize
+            && let Some(tx) = COMMAND_TX.get()
+        {
+            let _ = tx.send(TrayCommand::Optimize);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_wakes_an_idle_listener() {
+        let stop = Arc::new(StopEvent::new().unwrap());
+        let worker_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+        let thread = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            message_loop(&worker_stop).unwrap();
+        });
+
+        ready_rx.recv().unwrap();
+        stop.signal().unwrap();
+        wait_for_exit(&thread).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn shutdown_precedes_pending_messages() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PostThreadMessageW, WM_APP};
+
+        // 使用独立线程队列，不注册或合成任何系统热键。
+        let thread = std::thread::spawn(|| {
+            let stop = StopEvent::new().unwrap();
+            let mut msg = MSG::default();
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                PostThreadMessageW(GetCurrentThreadId(), WM_APP, WPARAM(0), LPARAM(0)).unwrap();
+            }
+            stop.signal().unwrap();
+            message_loop(&stop).unwrap();
+            assert!(unsafe { PeekMessageW(&mut msg, None, WM_APP, WM_APP, PM_REMOVE) }.as_bool());
+        });
+        wait_for_exit(&thread).unwrap();
+        thread.join().unwrap();
+    }
 
     #[test]
     #[cfg(target_os = "windows")]

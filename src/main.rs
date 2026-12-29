@@ -3,6 +3,7 @@
 use memory_cleaner::{locale, log_msg, runtime::Runtime, settings::Settings, tray, win32};
 
 fn main() {
+    win32::taskbar_window::init_process_dpi_awareness();
     if !win32::os::is_supported() {
         win32::os::reject_unsupported();
         return;

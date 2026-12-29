@@ -5,7 +5,7 @@ use std::mem::size_of;
 
 use anyhow::{Context, Result, bail};
 use rust_i18n::t;
-use windows::Win32::Foundation::{GetLastError, HANDLE};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
@@ -26,6 +26,9 @@ const FILE_ANY_ACCESS: u32 = 0;
 const IOCTL_MOUNTMGR_QUERY_POINTS: u32 =
     ctl_code(MOUNTMGRCONTROLTYPE, 2, METHOD_BUFFERED, FILE_ANY_ACCESS);
 const INITIAL_MOUNT_POINTS_BUFFER: usize = 16 * 1024;
+// 限制异常 Size 和挂载点持续变化时的重试开销。
+const MAX_MOUNT_POINTS_BUFFER: usize = 16 * 1024 * 1024;
+const MAX_MOUNT_POINTS_ATTEMPTS: usize = 12;
 
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
     (device_type << 16) | (access << 14) | (function << 2) | method
@@ -155,26 +158,14 @@ pub fn complete_volume_flush(report: VolumeFlushReport) -> Result<()> {
 }
 
 fn collect_volume_targets() -> Result<Vec<VolumeFlushTarget>> {
-    let mount_points = query_mount_points()?;
-    let mut seen = HashSet::new();
-    let mut targets = Vec::new();
-
-    for symbolic_link in mount_points {
-        if !is_volume_name_wide(&symbolic_link) {
-            continue;
-        }
-
-        if !seen.insert(symbolic_link.clone()) {
-            continue;
-        }
-
-        targets.push(VolumeFlushTarget {
+    let mut targets: Vec<_> = query_mount_points()?
+        .into_iter()
+        .map(|symbolic_link| VolumeFlushTarget {
             label: volume_display_label(&symbolic_link),
             symbolic_link,
-        });
-    }
-
-    targets.sort_by(|a, b| a.label.cmp(&b.label));
+        })
+        .collect();
+    targets.sort_unstable_by(|a, b| a.label.cmp(&b.label));
     Ok(targets)
 }
 
@@ -236,114 +227,127 @@ fn open_mount_manager() -> Result<OwnedWin32Handle> {
 
 fn query_mount_points_buffer(mount_mgr: HANDLE) -> Result<Vec<u8>> {
     let input = MountMgrMountPoint::default();
+    query_mount_points_with(|buffer, bytes_returned| unsafe {
+        DeviceIoControl(
+            mount_mgr,
+            IOCTL_MOUNTMGR_QUERY_POINTS,
+            Some((&input as *const MountMgrMountPoint).cast()),
+            size_of::<MountMgrMountPoint>() as u32,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(bytes_returned),
+            None,
+        )
+    })
+}
+
+fn query_mount_points_with(
+    mut query: impl FnMut(&mut [u8], &mut u32) -> windows::core::Result<()>,
+) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; INITIAL_MOUNT_POINTS_BUFFER];
-    let mut bytes_returned = 0u32;
+    for attempt in 1..=MAX_MOUNT_POINTS_ATTEMPTS {
+        let mut returned = 0;
+        match query(&mut buffer, &mut returned) {
+            Ok(()) => {
+                if returned as usize > buffer.len() {
+                    bail!("mount points byte count exceeds buffer");
+                }
+                buffer.truncate(returned as usize);
+                return Ok(buffer);
+            }
+            Err(error)
+                if error.code() == ERROR_MORE_DATA.to_hresult()
+                    || error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
+            Err(error) => return Err(error).context("IOCTL_MOUNTMGR_QUERY_POINTS failed"),
+        }
 
-    let first = unsafe {
-        DeviceIoControl(
-            mount_mgr,
-            IOCTL_MOUNTMGR_QUERY_POINTS,
-            Some((&input as *const MountMgrMountPoint).cast()),
-            size_of::<MountMgrMountPoint>() as u32,
-            Some(buffer.as_mut_ptr().cast()),
-            buffer.len() as u32,
-            Some(&mut bytes_returned),
-            None,
-        )
-    };
-
-    if first.is_ok() {
-        buffer.truncate(bytes_returned as usize);
-        return Ok(buffer);
+        // 失败时 returned 仅表示已写入的字节数；所需长度在头部的 Size 字段。
+        if attempt == MAX_MOUNT_POINTS_ATTEMPTS {
+            break;
+        }
+        let partial = buffer
+            .get(..returned as usize)
+            .context("mount points byte count exceeds buffer")?;
+        let next = match partial.first_chunk::<4>() {
+            Some(size) => u32::from_le_bytes(*size) as usize,
+            None => (buffer.len() * 2).min(MAX_MOUNT_POINTS_BUFFER),
+        };
+        if next <= buffer.len() || next > MAX_MOUNT_POINTS_BUFFER {
+            bail!("invalid or excessive mount points buffer size: {next}");
+        }
+        buffer.resize(next, 0);
     }
-
-    let err = unsafe { GetLastError() };
-    if err != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
-        return Err(first.unwrap_err()).context("IOCTL_MOUNTMGR_QUERY_POINTS failed");
-    }
-
-    if bytes_returned == 0 {
-        bail!("IOCTL_MOUNTMGR_QUERY_POINTS returned insufficient buffer with zero size");
-    }
-
-    buffer.resize(bytes_returned as usize, 0);
-    bytes_returned = 0;
-
-    unsafe {
-        DeviceIoControl(
-            mount_mgr,
-            IOCTL_MOUNTMGR_QUERY_POINTS,
-            Some((&input as *const MountMgrMountPoint).cast()),
-            size_of::<MountMgrMountPoint>() as u32,
-            Some(buffer.as_mut_ptr().cast()),
-            buffer.len() as u32,
-            Some(&mut bytes_returned),
-            None,
-        )
-    }
-    .context("IOCTL_MOUNTMGR_QUERY_POINTS retry failed")?;
-
-    buffer.truncate(bytes_returned as usize);
-    Ok(buffer)
+    bail!("IOCTL_MOUNTMGR_QUERY_POINTS exceeded retry limit")
 }
 
 fn parse_volume_symbolic_links(buffer: &[u8]) -> Result<Vec<Vec<u16>>> {
-    if buffer.len() < size_of::<MountMgrMountPointsHeader>() {
-        return Ok(Vec::new());
-    }
+    let header_size = size_of::<MountMgrMountPointsHeader>();
+    let header = buffer
+        .get(..header_size)
+        .context("mount points header truncated")?;
+    // 两个 repr(C) 结构只含整数；先检查完整长度，驱动返回的地址不保证对齐。
+    let header = unsafe {
+        header
+            .as_ptr()
+            .cast::<MountMgrMountPointsHeader>()
+            .read_unaligned()
+    };
+    let buffer = buffer
+        .get(..header.size as usize)
+        .context("mount points buffer size mismatch")?;
+    let entry_size = size_of::<MountMgrMountPoint>();
+    let entries_end = (header.number_of_mount_points as usize)
+        .checked_mul(entry_size)
+        .and_then(|bytes| header_size.checked_add(bytes))
+        .context("mount point count overflow")?;
+    let entries = buffer
+        .get(header_size..entries_end)
+        .context("mount points table truncated")?;
 
-    let header = read_mount_points_header(buffer)?;
-    let declared_size = header.size as usize;
-    if declared_size < size_of::<MountMgrMountPointsHeader>() || declared_size > buffer.len() {
-        bail!("mount points buffer size mismatch");
-    }
+    let field = |offset: u32, length: u16| -> Result<&[u8]> {
+        if length == 0 {
+            return Ok(&[]);
+        }
+        let start = offset as usize;
+        if start < entries_end {
+            bail!("mount point data overlaps table");
+        }
+        buffer
+            .get(start..)
+            .and_then(|data| data.get(..length as usize))
+            .context("mount point data out of range")
+    };
 
-    let mount_point_size = size_of::<MountMgrMountPoint>();
-    let entries_end = size_of::<MountMgrMountPointsHeader>()
-        .saturating_add(header.number_of_mount_points as usize * mount_point_size);
-
-    if entries_end > declared_size {
-        bail!("mount points buffer truncated");
-    }
-
+    let mut paths = HashSet::new();
+    let mut ids = HashSet::new();
     let mut links = Vec::new();
-    for index in 0..header.number_of_mount_points as usize {
-        let offset = size_of::<MountMgrMountPointsHeader>() + index * mount_point_size;
-        let mount_point = read_mount_point(buffer, offset, declared_size)?;
-        if mount_point.symbolic_link_name_length == 0 {
+    for entry in entries.chunks_exact(entry_size) {
+        let point = unsafe { entry.as_ptr().cast::<MountMgrMountPoint>().read_unaligned() };
+        let name = field(
+            point.symbolic_link_name_offset,
+            point.symbolic_link_name_length,
+        )?;
+        let id = field(point.unique_id_offset, point.unique_id_length)?;
+        if !matches!(name.len(), 96 | 98) {
+            continue;
+        }
+        let mut units = [0u16; 49];
+        let chars = &mut units[..name.len() / 2];
+        for (unit, bytes) in chars.iter_mut().zip(name.as_chunks::<2>().0) {
+            *unit = u16::from_le_bytes(*bytes);
+        }
+        if !is_volume_name_wide(chars) {
             continue;
         }
 
-        let name_offset = mount_point.symbolic_link_name_offset as usize;
-        let name_bytes = mount_point.symbolic_link_name_length as usize;
-        let name_end = name_offset.saturating_add(name_bytes);
-        if name_end > declared_size || !name_bytes.is_multiple_of(2) {
-            continue;
+        // UniqueId 是任意二进制串。仅卷 GUID 参与去重，盘符不能抢占卷标识。
+        let new_path = paths.insert(name);
+        let new_id = id.is_empty() || ids.insert(id);
+        if new_path && new_id {
+            links.push(chars.to_vec());
         }
-
-        let chars = buffer[name_offset..name_end]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|bytes| u16::from_le_bytes(*bytes))
-            .collect();
-        links.push(chars);
     }
-
     Ok(links)
-}
-
-fn read_mount_points_header(buffer: &[u8]) -> Result<MountMgrMountPointsHeader> {
-    let header_ptr = buffer.as_ptr() as *const MountMgrMountPointsHeader;
-    Ok(unsafe { header_ptr.read_unaligned() })
-}
-
-fn read_mount_point(buffer: &[u8], offset: usize, limit: usize) -> Result<MountMgrMountPoint> {
-    if offset.saturating_add(size_of::<MountMgrMountPoint>()) > limit {
-        bail!("mount point entry out of range");
-    }
-    let point_ptr = buffer[offset..].as_ptr() as *const MountMgrMountPoint;
-    Ok(unsafe { point_ptr.read_unaligned() })
 }
 
 /// `MOUNTMGR_IS_VOLUME_NAME` 的 Rust 实现（`mountmgr.h`）。
@@ -396,28 +400,152 @@ mod tests {
     }
 
     fn sample_mount_points_buffer() -> Vec<u8> {
-        let link = volume_guid_wide();
-        let link_bytes = link.len() * 2;
+        mount_points_buffer(&[(&volume_guid_wide(), &[])])
+    }
+
+    fn mount_points_buffer(points: &[(&[u16], &[u8])]) -> Vec<u8> {
         let header_size = size_of::<MountMgrMountPointsHeader>();
         let entry_size = size_of::<MountMgrMountPoint>();
-        let link_offset = header_size + entry_size;
-        let total_size = link_offset + link_bytes;
-
-        let mut buffer = vec![0u8; total_size];
-        buffer[..4].copy_from_slice(&(total_size as u32).to_le_bytes());
-        buffer[4..8].copy_from_slice(&1u32.to_le_bytes());
-
-        let entry_offset = header_size;
-        buffer[entry_offset..entry_offset + 4].copy_from_slice(&(link_offset as u32).to_le_bytes());
-        buffer[entry_offset + 4..entry_offset + 6]
-            .copy_from_slice(&(link_bytes as u16).to_le_bytes());
-
-        for (index, chunk) in link.iter().enumerate() {
-            let start = link_offset + index * 2;
-            buffer[start..start + 2].copy_from_slice(&chunk.to_le_bytes());
+        let mut buffer = vec![0u8; header_size + entry_size * points.len()];
+        buffer[4..8].copy_from_slice(&(points.len() as u32).to_le_bytes());
+        for (index, &(link, id)) in points.iter().enumerate() {
+            let entry = header_size + index * entry_size;
+            let offset = buffer.len() as u32;
+            buffer[entry..entry + 4].copy_from_slice(&offset.to_le_bytes());
+            buffer[entry + 4..entry + 6]
+                .copy_from_slice(&(std::mem::size_of_val(link) as u16).to_le_bytes());
+            buffer.extend(link.iter().flat_map(|c| c.to_le_bytes()));
+            if !id.is_empty() {
+                let offset = buffer.len() as u32;
+                buffer[entry + 8..entry + 12].copy_from_slice(&offset.to_le_bytes());
+                buffer[entry + 12..entry + 14].copy_from_slice(&(id.len() as u16).to_le_bytes());
+                buffer.extend_from_slice(id);
+            }
         }
-
+        let size = buffer.len() as u32;
+        buffer[..4].copy_from_slice(&size.to_le_bytes());
         buffer
+    }
+
+    #[test]
+    fn mount_points_query_uses_size_and_retries_when_list_grows() {
+        let link = volume_guid_wide();
+        let response = mount_points_buffer(&[(&link, &[0xff; 40_001])]);
+        let mut calls = 0;
+        let buffer = query_mount_points_with(|buffer, returned| {
+            calls += 1;
+            match calls {
+                1 => Err(windows::core::Error::from_hresult(
+                    ERROR_INSUFFICIENT_BUFFER.to_hresult(),
+                )),
+                2 => {
+                    assert!(
+                        buffer.len() > INITIAL_MOUNT_POINTS_BUFFER && buffer.len() < response.len()
+                    );
+                    buffer[..8].copy_from_slice(&response[..8]);
+                    *returned = 8;
+                    Err(windows::core::Error::from_hresult(
+                        ERROR_MORE_DATA.to_hresult(),
+                    ))
+                }
+                _ => {
+                    assert_eq!(buffer.len(), response.len());
+                    buffer.copy_from_slice(&response);
+                    *returned = response.len() as u32;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(parse_volume_symbolic_links(&buffer).unwrap(), vec![link]);
+    }
+
+    #[test]
+    fn mount_points_query_rejects_invalid_sizes_and_unrelated_errors() {
+        for size in [0, INITIAL_MOUNT_POINTS_BUFFER as u32, u32::MAX] {
+            let result = query_mount_points_with(|buffer, returned| {
+                buffer[..4].copy_from_slice(&size.to_le_bytes());
+                *returned = 4;
+                Err(windows::core::Error::from_hresult(
+                    ERROR_MORE_DATA.to_hresult(),
+                ))
+            });
+            assert!(result.is_err());
+        }
+        assert!(
+            query_mount_points_with(|_, returned| {
+                *returned = u32::MAX;
+                Ok(())
+            })
+            .is_err()
+        );
+        let denied = windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult();
+        let error = query_mount_points_with(|_, _| Err(windows::core::Error::from_hresult(denied)))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<windows::core::Error>().unwrap().code(),
+            denied
+        );
+    }
+
+    #[test]
+    fn mount_points_query_stops_when_size_never_stabilizes() {
+        let mut attempts = 0;
+        let result = query_mount_points_with(|buffer, returned| {
+            attempts += 1;
+            assert!(attempts <= MAX_MOUNT_POINTS_ATTEMPTS);
+            let size = buffer.len() as u32 + 8;
+            buffer[..4].copy_from_slice(&size.to_le_bytes());
+            *returned = 4;
+            Err(windows::core::Error::from_hresult(
+                ERROR_MORE_DATA.to_hresult(),
+            ))
+        });
+        assert!(result.is_err());
+        assert!(attempts > 1);
+    }
+
+    #[test]
+    fn parse_mount_points_deduplicates_binary_ids_and_paths() {
+        let links = [1, 2, 3, 4, 5].map(|n| {
+            let mut link = volume_guid_wide();
+            link[11] = u16::from(b'0' + n);
+            link
+        });
+        let drive: Vec<_> = r"\??\C:".encode_utf16().collect();
+        let id = &[0xff, 0, 1];
+        let buffer = mount_points_buffer(&[
+            (&drive, id),
+            (&links[0], id),
+            (&links[1], id),
+            (&links[1], &[]),
+            (&links[2], &[0xff, 0, 2]),
+            (&links[3], &[]),
+            (&links[3], &[]),
+            (&links[4], &[]),
+        ]);
+        let [first, _, third, fourth, fifth] = links;
+        assert_eq!(
+            parse_volume_symbolic_links(&buffer).unwrap(),
+            vec![first, third, fourth, fifth]
+        );
+    }
+
+    #[test]
+    fn parse_mount_points_rejects_truncated_table_and_invalid_id_ranges() {
+        assert!(parse_volume_symbolic_links(&[0; 7]).is_err());
+        let mut buffer = sample_mount_points_buffer();
+        buffer[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_volume_symbolic_links(&buffer).is_err());
+
+        let mut buffer = mount_points_buffer(&[(&volume_guid_wide(), &[0xff, 0, 1])]);
+        let end = buffer.len() as u32;
+        buffer.extend_from_slice(&[0; 4]);
+        let offset = size_of::<MountMgrMountPointsHeader>() + 8;
+        for invalid in [0, 8, end - 2, u32::MAX] {
+            buffer[offset..offset + 4].copy_from_slice(&invalid.to_le_bytes());
+            assert!(parse_volume_symbolic_links(&buffer).is_err());
+        }
     }
 
     #[test]

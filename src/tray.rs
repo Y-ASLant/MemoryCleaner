@@ -68,7 +68,10 @@ pub enum TrayCommand {
     FallbackSample,
     Metrics(CpuNetworkSnapshot),
     Optimize,
-    LowMemory,
+    MemoryPressure {
+        worker: thread::ThreadId,
+        low_since: Option<Instant>,
+    },
     MenuAction(String),
     SetSpinFrame {
         quarters: u32,

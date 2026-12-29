@@ -10,7 +10,7 @@ use crate::auto_cleanup::{
     AUTO_CLEANUP_POLL_INTERVAL, AutoCleanupSource, CleanupTiming, threshold_trigger_due,
 };
 use crate::locale;
-use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
+use crate::memory::{CommitStatus, MemorySection, MemoryStatus, SystemWorkingSet};
 use crate::messages::{cleanup_messages, format_cleanup_effect};
 use crate::optimize::{self, MemoryAreas};
 use crate::settings::Settings;
@@ -34,7 +34,7 @@ pub struct Runtime {
     above_threshold_ticks: u32,
     low_memory_monitor: Option<win32::memory_notification::MemoryNotificationMonitor>,
     monitor_retry_at: Option<Instant>,
-    low_memory_pending: bool,
+    low_memory_pending: Option<Instant>,
     stopped: bool,
     last_threshold_sample: Option<Instant>,
 }
@@ -56,7 +56,7 @@ impl Runtime {
             above_threshold_ticks: 0,
             low_memory_monitor: None,
             monitor_retry_at: None,
-            low_memory_pending: false,
+            low_memory_pending: None,
             stopped: false,
             last_threshold_sample: None,
         }
@@ -119,7 +119,7 @@ impl Runtime {
                     self.cpu_network = sample;
                 }
                 self.sync_low_memory_monitor(Instant::now());
-                if self.low_memory_pending {
+                if self.low_memory_pending.is_some() {
                     self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
                 }
                 self.refresh_stats();
@@ -131,9 +131,18 @@ impl Runtime {
                 self.sync_tray_tooltip();
                 self.sync_taskbar_window();
             }
-            TrayCommand::LowMemory => {
-                self.low_memory_pending = true;
-                self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
+            TrayCommand::MemoryPressure { worker, low_since } => {
+                // 关闭再打开后，队列里可能还有上一监视器的通知。
+                if self
+                    .low_memory_monitor
+                    .as_ref()
+                    .is_some_and(|m| m.worker_id() == Some(worker))
+                {
+                    self.low_memory_pending = low_since;
+                    if low_since.is_some() {
+                        self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
+                    }
+                }
             }
             TrayCommand::MenuAction(action) => self.handle_menu_action(&action),
             TrayCommand::Quit
@@ -264,7 +273,7 @@ impl Runtime {
         {
             self.low_memory_monitor.take();
             self.monitor_retry_at = None;
-            self.low_memory_pending = false;
+            self.low_memory_pending = None;
             return;
         }
         // 不重启健康的监视器，否则会丢失等待高内存通知的状态。
@@ -277,6 +286,7 @@ impl Runtime {
             return;
         }
         self.low_memory_monitor.take();
+        self.low_memory_pending = None;
         self.monitor_retry_at = Some(now + MONITOR_RETRY_INTERVAL);
         match win32::memory_notification::MemoryNotificationMonitor::start(self.command_tx.clone())
         {
@@ -296,16 +306,8 @@ impl Runtime {
     fn refresh_stats(&mut self) {
         self.refresh_metrics();
         self.system_working_set = SystemWorkingSet::query().ok();
-        match sections_from_status() {
-            Ok((physical, virtual_mem)) => {
-                self.physical = physical;
-                self.virtual_mem = virtual_mem;
-            }
-            Err(_) => {
-                self.physical = MemorySection::unavailable(&t!("memory.physical"));
-                self.virtual_mem = MemorySection::unavailable(&t!("memory.virtual"));
-            }
-        }
+        (self.physical, self.virtual_mem) =
+            sections_from_status(MemoryStatus::query().ok(), CommitStatus::query().ok());
     }
 
     fn refresh_metrics(&mut self) {
@@ -338,19 +340,22 @@ impl Runtime {
         self.sync_taskbar_window();
     }
 
-    fn run_optimize(&mut self, source: Option<AutoCleanupSource>) {
-        if self.is_optimizing || !self.cleanup_timing.allows(source, Instant::now()) {
-            return;
+    fn can_optimize(&self, source: Option<AutoCleanupSource>, now: Instant) -> bool {
+        if self.stopped || self.is_optimizing || !self.cleanup_timing.allows(source, now) {
+            return false;
         }
-        if source == Some(AutoCleanupSource::LowMemoryNotification) {
-            self.low_memory_pending = false;
-            if !self
-                .low_memory_monitor
-                .as_ref()
-                .is_some_and(|monitor| monitor.is_low())
-            {
-                return;
-            }
+        // 处于中间区间时暂缓，不丢弃请求。失败退避后同样要复查当前压力。
+        source != Some(AutoCleanupSource::LowMemoryNotification)
+            || (self.low_memory_pending.is_some()
+                && self
+                    .low_memory_monitor
+                    .as_ref()
+                    .is_some_and(|monitor| monitor.is_low()))
+    }
+
+    fn run_optimize(&mut self, source: Option<AutoCleanupSource>) {
+        if !self.can_optimize(source, Instant::now()) {
+            return;
         }
         let areas = self.settings.memory_areas();
         if let Some(source) = source {
@@ -453,15 +458,13 @@ impl Runtime {
     ) {
         self.cleanup_timing.record(source, succeeded, at);
         if succeeded {
-            self.low_memory_pending = false;
+            // 显示 Toast 时可能已进入下一轮低内存；只消费实际完成前的请求。
+            if self.low_memory_pending.is_some_and(|since| since <= at) {
+                self.low_memory_pending = None;
+            }
             if source.is_some() {
                 self.above_threshold_ticks = 0;
             }
-        } else if source == Some(AutoCleanupSource::LowMemoryNotification)
-            && self.settings.auto_cleanup_enabled
-        {
-            // 低内存监视器正在等压力解除，不能依赖它为本次失败再次发信号。
-            self.low_memory_pending = true;
         }
     }
 
@@ -518,31 +521,31 @@ impl Runtime {
     }
 }
 
-fn sections_from_status() -> anyhow::Result<(MemorySection, MemorySection)> {
-    let status = MemoryStatus::query()?;
-    let physical = MemorySection {
-        title: t!("memory.physical").to_string(),
-        total: status.total_phys,
-        used: status.used_phys(),
-        avail: status.avail_phys,
-        used_percent: status.memory_load as f32,
+fn sections_from_status(
+    physical: Option<MemoryStatus>,
+    commit: Option<CommitStatus>,
+) -> (MemorySection, MemorySection) {
+    let physical = match physical {
+        Some(status) => MemorySection {
+            title: t!("memory.physical").into_owned(),
+            total: status.total_phys,
+            used: status.used_phys(),
+            avail: status.avail_phys,
+            used_percent: status.memory_load as f32,
+        },
+        None => MemorySection::unavailable(&t!("memory.physical")),
     };
-    let virt_used = status
-        .total_page_file
-        .saturating_sub(status.avail_page_file);
-    let virt_percent = if status.total_page_file > 0 {
-        (virt_used as f64 / status.total_page_file as f64 * 100.0).round() as u32
-    } else {
-        0
+    let virtual_mem = match commit {
+        Some(status) if status.limit > 0 => MemorySection {
+            title: t!("memory.virtual").into_owned(),
+            total: status.limit,
+            used: status.used,
+            avail: status.limit.saturating_sub(status.used),
+            used_percent: (status.used as f64 / status.limit as f64 * 100.0).round() as f32,
+        },
+        _ => MemorySection::unavailable(&t!("memory.virtual")),
     };
-    let virtual_mem = MemorySection {
-        title: t!("memory.virtual").to_string(),
-        total: status.total_page_file,
-        used: virt_used,
-        avail: status.avail_page_file,
-        used_percent: virt_percent as f32,
-    };
-    Ok((physical, virtual_mem))
+    (physical, virtual_mem)
 }
 
 fn open_config_dir() {
@@ -794,6 +797,99 @@ mod tests {
     }
 
     #[test]
+    fn missing_commit_reading_does_not_interrupt_physical_pressure() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(
+            Settings {
+                auto_cleanup_threshold: 80,
+                ..Default::default()
+            },
+            tx,
+        );
+        let status = MemoryStatus {
+            total_phys: 1000,
+            avail_phys: 100,
+            memory_load: 90,
+        };
+        let now = Instant::now();
+        let (physical, commit) = sections_from_status(Some(status), None);
+        assert_eq!(commit.percent_label(), "—");
+        assert_eq!(physical.percent_label(), "90%");
+        assert!(!app.sample_threshold(now, physical.used_percent as u32));
+        assert!(app.sample_threshold(
+            now + AUTO_CLEANUP_POLL_INTERVAL,
+            physical.used_percent as u32
+        ));
+        let (physical, commit) = sections_from_status(
+            None,
+            Some(CommitStatus {
+                limit: 400,
+                used: 300,
+            }),
+        );
+        assert_eq!(physical.percent_label(), "—");
+        assert_eq!(commit.percent_label(), "75%");
+    }
+
+    #[test]
+    fn deferred_low_memory_survives_the_middle_band_until_pressure_returns() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let (monitor, signal) =
+            win32::memory_notification::MemoryNotificationMonitor::with_pressure_event(tx.clone());
+        let worker = monitor.worker_id().unwrap();
+        let mut app = Runtime::new(Settings::default(), tx);
+        app.low_memory_monitor = Some(monitor);
+        let source = Some(AutoCleanupSource::LowMemoryNotification);
+        let now = Instant::now();
+        signal(true);
+        app.is_optimizing = true;
+        app.handle_command(TrayCommand::MemoryPressure {
+            worker,
+            low_since: Some(now),
+        });
+        signal(false);
+        app.is_optimizing = false;
+        app.run_optimize(source);
+        assert!(!app.can_optimize(source, now));
+        signal(true);
+        assert!(app.can_optimize(source, now));
+        app.record_cleanup_result(source, true, now);
+        assert!(!app.can_optimize(source, now));
+    }
+
+    #[test]
+    fn late_completion_preserves_new_pressure_and_recovery_ends_it() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(Settings::default(), tx);
+        let at = Instant::now();
+        app.sync_low_memory_monitor(at);
+        let worker = app
+            .low_memory_monitor
+            .as_ref()
+            .unwrap()
+            .worker_id()
+            .unwrap();
+        let newer = at + Duration::from_millis(1);
+        app.is_optimizing = true;
+        app.handle_command(TrayCommand::MemoryPressure {
+            worker,
+            low_since: Some(newer),
+        });
+        app.handle_command(TrayCommand::OptimizeFinished {
+            source: None,
+            succeeded: true,
+            at,
+        });
+        assert_eq!(app.low_memory_pending, Some(newer));
+        app.handle_command(TrayCommand::MemoryPressure {
+            worker,
+            low_since: None,
+        });
+        app.record_cleanup_result(Some(AutoCleanupSource::LowMemoryNotification), false, newer);
+        assert!(app.low_memory_pending.is_none());
+    }
+
+    #[test]
     fn automatic_failures_use_short_backoff_instead_of_success_cooldown() {
         for (source, completed, due, due_after_retry) in [
             (Some(AutoCleanupSource::Threshold), 0, false, true),
@@ -818,6 +914,9 @@ mod tests {
                 ..Default::default()
             };
             let mut app = Runtime::new(settings, tx);
+            if source == Some(AutoCleanupSource::LowMemoryNotification) {
+                app.low_memory_pending = Some(Instant::now());
+            }
             app.handle_command(cleanup_finished(source, completed));
             let now = Instant::now();
             assert!(!app.sample_threshold(now, 90));
@@ -834,7 +933,7 @@ mod tests {
                 due_after_retry
             );
             assert_eq!(
-                app.low_memory_pending,
+                app.low_memory_pending.is_some(),
                 source == Some(AutoCleanupSource::LowMemoryNotification) && completed == 0
             );
         }
