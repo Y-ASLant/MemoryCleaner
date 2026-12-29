@@ -7,12 +7,16 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
 ### 变更
 
-- 配置为空、损坏或不可读时，设置中显示文件位置并暂停保存和自启同步。正常保存时保留手动修改的其他设置。
-- 按用户隔离登录自启，更新期间同步禁用托盘和设置开关。修复缺失或错误的通知标识，切换语言时清理结果使用当前语言。
-- 自动清理不再漏掉忙碌期间的低内存请求，监听失败后自动重试；占用回落时重置阈值计时，全部失败后逐步延长重试间隔。隐藏窗口时跳过清理动画等待。
-- 物理内存和提交内存可独立显示。支持较大的挂载点列表，避免重复刷写同一卷。损坏的日志仍受 2 MiB 大小限制。
+- **界面组件**：将 `gpui-kit` 及配套组件升级至 1.2.0，继续使用 GPUI 0.3.0。
+- **配置保护**：配置为空、仅含注释、损坏或不可读时，设置中显示文件位置并暂停保存和自启同步。正常保存时保留手动修改的其他设置。
+- **开机自启**：按 Windows 用户隔离登录任务，更新期间同时禁用托盘和设置中的开关，失败时恢复原状态。
+- **自动清理**：忙碌结束后复查低内存请求，监听失败后自动重试。占用回落时重置阈值计时，清理全部失败后逐步延长重试间隔。隐藏窗口时跳过清理动画等待。
+- **通知与热键**：修复开始菜单快捷方式的通知标识，切换语言后清理结果使用当前语言。关闭热键时不再无限等待。
+- **内存与磁盘**：物理内存和提交内存独立显示。支持较大的挂载点列表，避免重复刷写同一卷。调试日志即使损坏也受 2 MiB 大小限制。
 
 ## [1.3.0] - 2026-12-25
 
@@ -228,12 +232,16 @@ Records Memory Cleaner releases. Format follows [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
 ### Changed
 
-- Empty, damaged or unreadable settings now pause saving and startup synchronization and show the file location. Normal saves preserve manual edits to other settings.
-- Scope startup to the signed-in user and disable both switches during updates. Repair missing or incorrect notification IDs and use the current language for cleanup results.
-- Recheck low-memory requests received while busy, retry failed monitors, reset the threshold timer on dips and back off after complete failures. Skip animation delays when hidden.
-- Show physical and committed memory independently. Handle larger mount lists, avoid duplicate volume flushes and enforce the 2 MiB limit even on corrupt logs.
+- **UI components** — Updated `gpui-kit` and its companion components to 1.2.0, retaining GPUI 0.3.0.
+- **Settings protection** — Empty, comment-only, damaged or unreadable settings pause saving and startup synchronization and show the file location. Normal saves preserve manual edits to other settings.
+- **Run at startup** — Logon tasks are scoped to each Windows user. The tray and settings switches are disabled during updates and revert on failure.
+- **Automatic cleanup** — Recheck low-memory requests received while busy, retry failed monitors, reset the threshold timer on dips and back off after complete failures. Skip animation delays when hidden.
+- **Notifications and hotkeys** — Repair Start menu shortcut notification IDs and use the current language for cleanup results. Disabling a hotkey no longer waits indefinitely.
+- **Memory and disk** — Show physical and committed memory independently. Handle larger mount lists, avoid duplicate volume flushes and enforce the 2 MiB limit even on corrupt debug logs.
 
 ## [1.3.0] - 2026-12-25
 
@@ -434,7 +442,8 @@ Since [1.0.0]: process exclusion, global cleanup hotkey (default Ctrl+Alt+C) wit
 
 Initial public release: 8 memory cleanup regions, GPUI UI, system tray, administrator elevation, settings persistence.
 
-[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.1.2...v1.2.0

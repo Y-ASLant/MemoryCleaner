@@ -170,7 +170,7 @@ cargo run --release
 | 依赖 | 用途 |
 |------|------|
 | [Rust](https://www.rust-lang.org/) | 语言与运行时 |
-| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.1.0 | GPU 加速 UI 框架与组件库（`gpui-pre` 后端，按需嵌入界面图标） |
+| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.2.0 | GPU 加速 UI 框架与组件库（`gpui-pre` 后端，按需嵌入界面图标） |
 | [windows-rs](https://github.com/microsoft/windows-rs) 0.101.0 | Win32 API（内存管理、权限、窗口控制、Toast、RegisterHotKey） |
 | [tray-icon](https://crates.io/crates/tray-icon) 0.29.0 | 系统托盘图标与菜单 |
 | [smol](https://crates.io/crates/smol) | 异步定时与阻塞任务卸载 |

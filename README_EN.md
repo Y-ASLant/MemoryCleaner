@@ -170,7 +170,7 @@ Committed memory uses `GetPerformanceInfo` to show system-wide commit usage and 
 | Dependency | Purpose |
 |------------|---------|
 | [Rust](https://www.rust-lang.org/) | Language and runtime |
-| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.1.0 | GPU-accelerated UI framework and components (`gpui-pre` backend, embedding only the required icons) |
+| [gpui-kit](https://github.com/longbridge/gpui-kit) 1.2.0 | GPU-accelerated UI framework and components (`gpui-pre` backend, embedding only the required icons) |
 | [windows-rs](https://github.com/microsoft/windows-rs) 0.101.0 | Win32 API (memory management, privileges, window control, Toast, RegisterHotKey) |
 | [tray-icon](https://crates.io/crates/tray-icon) 0.29.0 | System tray icon and menu |
 | [smol](https://crates.io/crates/smol) | Async scheduling and blocking task offload |
