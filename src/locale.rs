@@ -20,7 +20,15 @@ pub fn list_separator() -> &'static str {
 
 /// 按设置中的有效语言写入全局 i18n 状态。
 pub fn apply(settings: &Settings) {
-    rust_i18n::set_locale(settings.effective_locale());
+    let next = settings.effective_locale();
+    with_current(|| rust_i18n::set_locale(next));
+}
+
+/// Hold the language stable only while formatting a result, never across I/O.
+pub(crate) fn with_current<T>(format: impl FnOnce() -> T) -> T {
+    static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
+    format()
 }
 
 #[cfg(test)]

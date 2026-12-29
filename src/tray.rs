@@ -48,9 +48,24 @@ const THRESHOLD_SPECS: &[(u32, &str)] = &[
     (95, "threshold_95"),
 ];
 
+pub(crate) fn threshold_from_action(action: &str) -> Option<u32> {
+    THRESHOLD_SPECS
+        .iter()
+        .find(|(_, id)| *id == action)
+        .map(|(value, _)| *value)
+}
+
+pub(crate) fn area_from_action(action: &str) -> Option<MemoryAreas> {
+    AREA_SPECS
+        .iter()
+        .find(|(id, _)| *id == action)
+        .map(|(_, area)| *area)
+}
+
 #[derive(Debug)]
 pub enum TrayCommand {
     RefreshTooltip,
+    FallbackSample,
     Metrics(CpuNetworkSnapshot),
     Optimize,
     LowMemory,
@@ -580,7 +595,9 @@ where
         }
         // 其他消息不能推迟采样。菜单关闭后只补一次，不追赶错过的帧。
         if deadline.is_some_and(|at| Instant::now() >= at) {
-            refresh.get_or_insert(TrayCommand::RefreshTooltip);
+            if !matches!(refresh, Some(TrayCommand::Metrics(_))) {
+                refresh = Some(TrayCommand::FallbackSample);
+            }
             deadline = next_deadline();
         }
         if let Some(command) = refresh {
@@ -611,6 +628,20 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_menu_action_maps_to_one_choice() {
+        for &(id, area) in AREA_SPECS {
+            assert_eq!(area_from_action(id), Some(area));
+            assert_eq!(threshold_from_action(id), None);
+        }
+        for &(value, id) in THRESHOLD_SPECS {
+            assert_eq!(threshold_from_action(id), Some(value));
+            assert_eq!(area_from_action(id), None);
+        }
+        assert_eq!(threshold_from_action("threshold_999"), None);
+        assert_eq!(area_from_action("area_unknown"), None);
+    }
+
     use super::*;
     use crate::locale::with_locale;
 

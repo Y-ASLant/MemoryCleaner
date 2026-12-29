@@ -1,6 +1,5 @@
 //! 无窗口运行时：设置、清理、自动清理与指标采样。
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +35,8 @@ pub struct Runtime {
     low_memory_monitor: Option<win32::memory_notification::MemoryNotificationMonitor>,
     monitor_retry_at: Option<Instant>,
     low_memory_pending: bool,
-    stop_background: Arc<AtomicBool>,
+    stopped: bool,
+    last_threshold_sample: Option<Instant>,
 }
 
 impl Runtime {
@@ -57,7 +57,8 @@ impl Runtime {
             low_memory_monitor: None,
             monitor_retry_at: None,
             low_memory_pending: false,
-            stop_background: Arc::new(AtomicBool::new(false)),
+            stopped: false,
+            last_threshold_sample: None,
         }
     }
 
@@ -78,7 +79,6 @@ impl Runtime {
         app.sync_tray();
 
         let runtime = Arc::new(Mutex::new(app));
-        spawn_threshold_loop(Arc::clone(&runtime));
         (runtime, fallback)
     }
 
@@ -116,7 +116,11 @@ impl Runtime {
     fn dispatch(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::Optimize => self.run_optimize(None),
-            TrayCommand::RefreshTooltip | TrayCommand::Metrics(_) => {
+            TrayCommand::RefreshTooltip | TrayCommand::FallbackSample | TrayCommand::Metrics(_) => {
+                let periodic = matches!(
+                    command,
+                    TrayCommand::Metrics(_) | TrayCommand::FallbackSample
+                );
                 if let TrayCommand::Metrics(sample) = command {
                     self.cpu_network = sample;
                 }
@@ -125,6 +129,11 @@ impl Runtime {
                     self.run_optimize(Some(AutoCleanupSource::LowMemoryNotification));
                 }
                 self.refresh_stats();
+                if periodic
+                    && self.sample_threshold(Instant::now(), self.physical.used_percent as u32)
+                {
+                    self.run_optimize(Some(AutoCleanupSource::Threshold));
+                }
                 self.sync_tray_tooltip();
                 self.sync_taskbar_window();
             }
@@ -153,7 +162,7 @@ impl Runtime {
             "auto_cleanup" => {
                 let next = !self.settings.auto_cleanup_enabled;
                 self.settings.update(|s| s.auto_cleanup_enabled = next);
-                self.above_threshold_ticks = 0;
+                self.reset_threshold();
                 self.sync_low_memory_monitor(Instant::now());
             }
             "notifications" => {
@@ -182,41 +191,45 @@ impl Runtime {
             "lang_tw" => self.set_language("zh-TW"),
             "lang_zh" => self.set_language("zh-CN"),
             "lang_en" => self.set_language("en"),
-            "threshold_0" => self.set_threshold(0),
-            "threshold_70" => self.set_threshold(70),
-            "threshold_80" => self.set_threshold(80),
-            "threshold_90" => self.set_threshold(90),
-            "threshold_95" => self.set_threshold(95),
-            other if other.starts_with("area_") => self.toggle_area(other),
-            _ => {}
+            other => {
+                if let Some(threshold) = tray::threshold_from_action(other) {
+                    self.set_threshold(threshold);
+                } else if let Some(area) = tray::area_from_action(other) {
+                    self.toggle_area(area);
+                }
+            }
         }
         self.sync_tray();
     }
 
-    fn toggle_area(&mut self, action: &str) {
-        let Some(area) = area_from_action(action) else {
-            return;
-        };
+    fn toggle_area(&mut self, area: MemoryAreas) {
         if self.is_optimizing {
             return;
         }
-        let mut areas = self.settings.memory_areas();
-        if areas.contains(area) {
-            areas.remove(area);
-        } else {
-            match area {
-                MemoryAreas::STANDBY_LIST => areas.remove(MemoryAreas::STANDBY_LIST_LOW_PRIORITY),
-                MemoryAreas::STANDBY_LIST_LOW_PRIORITY => areas.remove(MemoryAreas::STANDBY_LIST),
-                _ => {}
+        let before = self.settings.memory_areas();
+        let selected = !before.contains(area);
+        // Apply the user's choice to both snapshots without replacing unrelated bits.
+        self.settings.update(|s| {
+            if selected {
+                let conflict = match area {
+                    MemoryAreas::STANDBY_LIST => MemoryAreas::STANDBY_LIST_LOW_PRIORITY,
+                    MemoryAreas::STANDBY_LIST_LOW_PRIORITY => MemoryAreas::STANDBY_LIST,
+                    _ => MemoryAreas::empty(),
+                };
+                s.memory_areas = (s.memory_areas & !conflict.bits()) | area.bits();
+            } else {
+                s.memory_areas &= !area.bits();
             }
-            areas.insert(area);
+        });
+        if before.is_empty() != self.settings.memory_areas().is_empty() {
+            self.reset_threshold();
+            self.sync_low_memory_monitor(Instant::now());
         }
-        self.settings.update(|s| s.memory_areas = areas.bits());
     }
 
     fn set_threshold(&mut self, threshold: u32) {
         if self.settings.auto_cleanup_threshold != threshold {
-            self.above_threshold_ticks = 0;
+            self.reset_threshold();
         }
         self.settings.update(|s| {
             s.auto_cleanup_threshold = threshold;
@@ -251,7 +264,10 @@ impl Runtime {
     }
 
     fn sync_low_memory_monitor(&mut self, now: Instant) {
-        if !self.settings.auto_cleanup_enabled || self.stop_background.load(Ordering::Relaxed) {
+        if !self.settings.auto_cleanup_enabled
+            || self.stopped
+            || self.settings.memory_areas().is_empty()
+        {
             self.low_memory_monitor.take();
             self.monitor_retry_at = None;
             self.low_memory_pending = false;
@@ -278,7 +294,7 @@ impl Runtime {
     }
 
     fn shutdown(&mut self) {
-        self.stop_background.store(true, Ordering::Relaxed);
+        self.stopped = true;
         self.low_memory_monitor.take();
         win32::taskbar_window::shutdown();
     }
@@ -380,12 +396,12 @@ impl Runtime {
                     let name = step.label;
                     match (step.run)() {
                         Ok(()) => {
-                            completed.push(name.clone());
+                            completed.push(step.area);
                             crate::log::write(&format!("[optimize] {name} succeeded"));
                         }
                         Err(error) => {
                             crate::log::write(&format!("[optimize] {name} failed: {error:#}"));
-                            errors.push(name);
+                            errors.push(step.area);
                         }
                     }
                 }
@@ -400,28 +416,34 @@ impl Runtime {
                     .map(|s| (s.avail_phys, s.memory_load))
                     .unwrap_or_default();
 
-                let effect_detail = if memory_sample_available {
-                    format_cleanup_effect(
-                        avail_before,
-                        avail_after,
-                        memory_load_before,
-                        memory_load_after,
-                    )
-                } else {
-                    t!("memory.unavailable").to_string()
-                };
-                let completed_refs: Vec<&str> = completed.iter().map(String::as_str).collect();
-                let errors_refs: Vec<&str> = errors.iter().map(String::as_str).collect();
-                let status =
-                    build_cleanup_result_message(&completed_refs, &errors_refs, &effect_detail);
+                let (status, toast) = locale::with_current(|| {
+                    let effect_detail = if memory_sample_available {
+                        format_cleanup_effect(
+                            avail_before,
+                            avail_after,
+                            memory_load_before,
+                            memory_load_after,
+                        )
+                    } else {
+                        t!("memory.unavailable").to_string()
+                    };
+                    let completed = MemoryAreas::result_labels(&completed);
+                    let errors = MemoryAreas::result_labels(&errors);
+                    let completed_refs: Vec<&str> = completed.iter().map(String::as_str).collect();
+                    let errors_refs: Vec<&str> = errors.iter().map(String::as_str).collect();
+                    let status =
+                        build_cleanup_result_message(&completed_refs, &errors_refs, &effect_detail);
+                    let toast = notify.then(|| {
+                        crate::messages::cleanup_toast(
+                            &completed_refs,
+                            &errors_refs,
+                            &effect_detail,
+                        )
+                    });
+                    (status, toast)
+                });
                 crate::log::write(&format!("[optimize] result: {status}"));
-
-                if notify {
-                    let (title, body) = crate::messages::cleanup_toast(
-                        &completed_refs,
-                        &errors_refs,
-                        &effect_detail,
-                    );
+                if let Some((title, body)) = toast {
                     show_notification(&title, &body);
                 }
 
@@ -475,24 +497,37 @@ impl Runtime {
         self.sync_taskbar_window();
     }
 
-    /// 返回下次轮询间隔：关闭阈值时拉长睡眠，减少空闲抢锁。
-    fn poll_threshold(&mut self) -> Duration {
-        if !self.settings.auto_cleanup_enabled || self.settings.auto_cleanup_threshold == 0 {
-            self.above_threshold_ticks = 0;
-            return Duration::from_secs(30);
+    fn reset_threshold(&mut self) {
+        self.above_threshold_ticks = 0;
+        self.last_threshold_sample = None;
+    }
+
+    /// Reuse the periodic memory reading. Never replay missed ticks after sleep.
+    fn sample_threshold(&mut self, now: Instant, load: u32) -> bool {
+        if self.is_optimizing
+            || self.stopped
+            || !self.settings.auto_cleanup_enabled
+            || self.settings.auto_cleanup_threshold == 0
+            || self.settings.memory_areas().is_empty()
+        {
+            self.reset_threshold();
+            return false;
         }
-        if self.is_optimizing {
-            self.above_threshold_ticks = 0;
-            return AUTO_CLEANUP_POLL_INTERVAL;
+        if let Some(previous) = self.last_threshold_sample {
+            let elapsed = now.saturating_duration_since(previous);
+            if elapsed < AUTO_CLEANUP_POLL_INTERVAL {
+                return false;
+            }
+            if elapsed >= AUTO_CLEANUP_POLL_INTERVAL * 2 {
+                self.above_threshold_ticks = 0;
+            }
         }
-        let memory_load = MemoryStatus::query()
-            .map(|status| status.memory_load)
-            .unwrap_or(0);
-        if self.threshold_due(memory_load) {
+        self.last_threshold_sample = Some(now);
+        if self.threshold_due(load) {
             self.above_threshold_ticks = 0;
-            self.run_optimize(Some(AutoCleanupSource::Threshold));
+            return true;
         }
-        AUTO_CLEANUP_POLL_INTERVAL
+        false
     }
 
     fn threshold_due(&mut self, memory_load: u32) -> bool {
@@ -538,19 +573,6 @@ fn sections_from_status() -> anyhow::Result<(MemorySection, MemorySection)> {
         used_percent: virt_percent as f32,
     };
     Ok((physical, virtual_mem))
-}
-
-fn area_from_action(action: &str) -> Option<MemoryAreas> {
-    Some(match action {
-        "area_working_set" => MemoryAreas::WORKING_SET,
-        "area_system_file_cache" => MemoryAreas::SYSTEM_FILE_CACHE,
-        "area_modified_page_list" => MemoryAreas::MODIFIED_PAGE_LIST,
-        "area_standby_list" => MemoryAreas::STANDBY_LIST,
-        "area_standby_list_low" => MemoryAreas::STANDBY_LIST_LOW_PRIORITY,
-        "area_combined_page_list" => MemoryAreas::COMBINED_PAGE_LIST,
-        "area_modified_file_cache" => MemoryAreas::MODIFIED_FILE_CACHE,
-        _ => return None,
-    })
 }
 
 fn open_config_dir() {
@@ -608,27 +630,108 @@ fn spawn_metrics_loop(command_tx: CommandTx) -> std::io::Result<()> {
         .map(drop)
 }
 
-fn spawn_threshold_loop(runtime: Arc<Mutex<Runtime>>) {
-    let stop = lock(&runtime).stop_background.clone();
-    let _ = thread::Builder::new()
-        .name("threshold-cleanup".into())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                let sleep_for = if let Ok(mut app) = runtime.lock() {
-                    app.poll_threshold()
-                } else {
-                    AUTO_CLEANUP_POLL_INTERVAL
-                };
-                thread::sleep(sleep_for);
-            }
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::settings::tests::with_temp_appdata;
+
+    #[test]
+    fn hover_does_not_advance_threshold_in_fallback_mode() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(
+            Settings {
+                auto_cleanup_enabled: true,
+                auto_cleanup_threshold: 100,
+                ..Settings::default()
+            },
+            tx,
+        );
+        app.configure_metrics(Err(std::io::Error::other("no worker")));
+        app.dispatch(TrayCommand::RefreshTooltip);
+        assert!(app.last_threshold_sample.is_none());
+        app.dispatch(TrayCommand::FallbackSample);
+        assert!(app.last_threshold_sample.is_some());
+    }
+
+    #[test]
+    fn threshold_sampling_needs_two_spaced_readings_even_after_hover_or_resume() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(
+            Settings {
+                auto_cleanup_enabled: true,
+                auto_cleanup_threshold: 80,
+                ..Settings::default()
+            },
+            tx,
+        );
+        let now = Instant::now();
+        assert!(!app.sample_threshold(now, 90));
+        assert!(!app.sample_threshold(now + Duration::from_secs(1), 90));
+        assert!(app.sample_threshold(now + Duration::from_secs(5), 90));
+        assert!(!app.sample_threshold(now + Duration::from_secs(6), 90));
+        assert!(!app.sample_threshold(now + Duration::from_secs(10), 90));
+        assert!(!app.sample_threshold(now + Duration::from_secs(60), 90));
+        app.settings.auto_cleanup_threshold = 0;
+        assert!(!app.sample_threshold(now + Duration::from_secs(65), 90));
+        app.settings.auto_cleanup_threshold = 80;
+        assert!(!app.sample_threshold(now + Duration::from_secs(66), 90));
+        assert!(app.sample_threshold(now + Duration::from_secs(71), 90));
+    }
+
+    #[test]
+    fn tray_toggles_only_the_selected_area_and_its_conflict() {
+        with_temp_appdata(|_| {
+            let (tx, _rx) = tray::command_channel().unwrap();
+            let mut app = Runtime::new(
+                Settings {
+                    memory_areas: 1,
+                    ..Settings::default()
+                },
+                tx,
+            );
+            let disk = Settings {
+                memory_areas: 3,
+                ..Settings::default()
+            };
+            disk.try_save().unwrap();
+            app.handle_menu_action("area_working_set");
+            assert_eq!(
+                Settings::load().memory_areas(),
+                MemoryAreas::SYSTEM_FILE_CACHE
+            );
+            app.handle_menu_action("area_standby_list_low");
+            app.handle_menu_action("area_standby_list");
+            assert_eq!(
+                Settings::load().memory_areas(),
+                MemoryAreas::SYSTEM_FILE_CACHE | MemoryAreas::STANDBY_LIST
+            );
+        });
+    }
+
+    #[test]
+    fn monitor_rearms_only_when_an_area_becomes_available() {
+        with_temp_appdata(|_| {
+            let (tx, _rx) = tray::command_channel().unwrap();
+            let mut app = Runtime::new(
+                Settings {
+                    memory_areas: 0,
+                    auto_cleanup_enabled: true,
+                    ..Settings::default()
+                },
+                tx,
+            );
+            app.sync_low_memory_monitor(Instant::now());
+            assert!(app.low_memory_monitor.is_none());
+            app.handle_menu_action("area_working_set");
+            let id = app.low_memory_monitor.as_ref().unwrap().worker_id();
+            app.handle_menu_action("area_system_file_cache");
+            assert_eq!(app.low_memory_monitor.as_ref().unwrap().worker_id(), id);
+            app.handle_menu_action("area_working_set");
+            app.handle_menu_action("area_system_file_cache");
+            assert!(app.low_memory_monitor.is_none());
+        });
+    }
 
     #[test]
     fn tray_edits_and_shutdown_preserve_external_settings() {
@@ -754,7 +857,7 @@ mod tests {
         let (samples, readings) = std::sync::mpsc::channel();
         let pump = thread::spawn(move || {
             tray::run_loop(rx, interval, |command| {
-                if let TrayCommand::RefreshTooltip = command {
+                if let TrayCommand::FallbackSample = command {
                     app.dispatch(command);
                     let connected = app.metrics_sampler.as_ref().unwrap().has_active_network();
                     samples
