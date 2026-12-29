@@ -6,11 +6,20 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
+### 变更
+
+- 自动清理复用定期内存采样。未选择清理区域时暂停低内存监听，重新选择后恢复。
+- 内存占用连续达到阈值至少 5 秒才触发清理。低于阈值或长时间中断后重新计时，鼠标悬停不计入采样。
+- 登录自启任务按 Windows 用户隔离，仅在对应用户登录时触发。自动迁移当前用户已启用的旧任务。
+
 ### 修复
 
+- 从托盘切换清理区域时，保留手动修改的其他区域设置。清理期间切换语言不再导致同一条通知混用不同语言。
 - 低内存请求不再因短暂缓解或上一轮清理完成而丢失。提交内存读数不可用时仍显示物理内存并检查清理阈值。
 - 改善任务栏指标条在混合缩放屏幕上的定位，避免查询天气组件或关闭热键时阻塞托盘。
-- 修复开始菜单快捷方式的通知标识，按用户隔离登录自启任务。
+- 修复开始菜单快捷方式中缺失或错误的通知标识。
 - 挂载点较多时仍能枚举卷，同一卷的多个路径只刷写一次。损坏的日志仍受大小限制。
 
 ## [1.2.0] - 2026-12-25
@@ -70,11 +79,20 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-30
+
+### Changed
+
+- Automatic cleanup reuses periodic memory readings. Low-memory monitoring pauses when no cleanup areas are selected and resumes when an area is selected.
+- Memory usage must stay at or above the threshold for at least 5 seconds. A dip or a long sampling gap resets the timer. Hovering over the tray icon does not count as a sample.
+- Startup tasks are now separate for each Windows user and run only when that user signs in. Enabled legacy tasks belonging to the current user migrate automatically.
+
 ### Fixed
 
+- Changing cleanup areas from the tray preserves manual edits to other areas. Switching languages during cleanup no longer mixes languages within a notification.
 - Keep pending low-memory requests across brief recoveries and late cleanup results. Physical memory readings and threshold checks remain available when commit sampling fails.
 - Improve taskbar placement on displays with different scaling and keep the tray responsive during widget searches and hotkey shutdown.
-- Repair notification IDs on Start menu shortcuts and isolate startup tasks by Windows user.
+- Repair missing or incorrect notification IDs on Start menu shortcuts.
 - Handle large mount point lists and flush each volume only once across multiple paths. Corrupt logs still respect the size limit.
 
 ## [1.2.0] - 2026-12-25
@@ -126,7 +144,8 @@ Initial release.
 - **Debug log**: optional `App.log` beside exe (≤ 2 MiB single file).
 - **Product identity**: `MemoryCleanerLite.exe`, `%APPDATA%\MemoryCleanerLite`, separate mutex / startup task / AUMID. Release tag may be `v1.0.0-lite`.
 
-[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.2.0-lite...HEAD
+[Unreleased]: https://github.com/Y-ASLant/MemoryCleaner/compare/v1.4.0-lite...HEAD
+[1.4.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.4.0-lite
 [1.2.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.2.0-lite
 [1.1.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.1.0-lite
 [1.0.0]: https://github.com/Y-ASLant/MemoryCleaner/releases/tag/v1.0.0-lite
