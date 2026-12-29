@@ -24,7 +24,7 @@ pub fn apply(settings: &Settings) {
     with_current(|| rust_i18n::set_locale(next));
 }
 
-/// Hold the language stable only while formatting a result, never across I/O.
+/// Hold the language stable only while formatting text, never across I/O.
 pub(crate) fn with_current<T>(format: impl FnOnce() -> T) -> T {
     static LOCALE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCALE.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,7 +69,12 @@ mod tests {
             assert_eq!(rust_i18n::t!("settings.language_tw"), "繁體中文（台灣）");
             assert_eq!(list_separator(), "、");
             assert_eq!(
-                crate::messages::build_cleanup_result_message(&[], &["工作集", "待命清單"], ""),
+                crate::messages::build_cleanup_result_message(
+                    0,
+                    crate::optimize::MemoryAreas::WORKING_SET
+                        | crate::optimize::MemoryAreas::STANDBY_LIST,
+                    "",
+                ),
                 "清理失敗：工作集、待命清單"
             );
             rust_i18n::set_locale("en");

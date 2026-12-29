@@ -61,9 +61,9 @@ fn main() {
         log_msg(&format!("[taskbar-window] install failed: {e:#}"));
     }
 
-    let (runtime, fallback_interval) = Runtime::start(settings, command_tx);
+    let (mut runtime, fallback_interval) = Runtime::start(settings, command_tx);
 
     tray::run_loop(command_rx, fallback_interval, |command| {
-        Runtime::handle_command(&runtime, command);
+        runtime.handle_command(command);
     });
 }

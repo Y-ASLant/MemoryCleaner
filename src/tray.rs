@@ -709,7 +709,7 @@ mod tests {
             let (tx, _rx) = command_channel().unwrap();
             hotkey::bind_command_sender(tx.clone());
             install(tx.clone(), &settings).unwrap();
-            let (runtime, _) = Runtime::start(settings, tx);
+            let (mut runtime, _) = Runtime::start(settings, tx);
             let checked = || {
                 TRAY.with(|cell| {
                     cell.borrow()
@@ -725,9 +725,8 @@ mod tests {
             let mut disk = Settings::load();
             disk.cleanup_hotkey_enabled = false;
             disk.try_save().unwrap();
-            let toggle = || {
-                Runtime::handle_command(&runtime, TrayCommand::MenuAction("cleanup_hotkey".into()))
-            };
+            let mut toggle =
+                || runtime.handle_command(TrayCommand::MenuAction("cleanup_hotkey".into()));
             toggle();
             assert!(!checked());
             assert!(!Settings::load().cleanup_hotkey_enabled);
@@ -736,7 +735,7 @@ mod tests {
             assert!(checked());
             assert!(Settings::load().cleanup_hotkey_enabled);
             toggle();
-            Runtime::handle_command(&runtime, TrayCommand::Quit);
+            runtime.handle_command(TrayCommand::Quit);
             TRAY.with(|cell| cell.take());
         });
     }

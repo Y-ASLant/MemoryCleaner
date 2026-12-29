@@ -1,6 +1,6 @@
 //! 无窗口运行时：设置、清理、自动清理与指标采样。
 
-use std::sync::{Arc, Mutex};
+use std::borrow::Cow;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use crate::auto_cleanup::{
 };
 use crate::locale;
 use crate::memory::{MemorySection, MemoryStatus, SystemWorkingSet};
-use crate::messages::{build_cleanup_result_message, format_cleanup_effect};
+use crate::messages::{cleanup_messages, format_cleanup_effect};
 use crate::optimize::{self, MemoryAreas};
 use crate::settings::Settings;
 use crate::system_metrics::{CpuNetworkSnapshot, SystemMetricsSampler};
@@ -63,10 +63,7 @@ impl Runtime {
     }
 
     /// 仅指标线程启动失败时，主循环需要定时唤醒采样。
-    pub fn start(
-        settings: Settings,
-        command_tx: CommandTx,
-    ) -> (Arc<Mutex<Self>>, Option<Duration>) {
+    pub fn start(settings: Settings, command_tx: CommandTx) -> (Self, Option<Duration>) {
         crate::log::set_debug_enabled(settings.debug_logging);
         let mut app = Self::new(settings, command_tx);
         let fallback = app.configure_metrics(spawn_metrics_loop(app.command_tx.clone()));
@@ -78,8 +75,7 @@ impl Runtime {
         app.sync_low_memory_monitor(Instant::now());
         app.sync_tray();
 
-        let runtime = Arc::new(Mutex::new(app));
-        (runtime, fallback)
+        (app, fallback)
     }
 
     fn configure_metrics(&mut self, worker: std::io::Result<()>) -> Option<Duration> {
@@ -92,10 +88,10 @@ impl Runtime {
         }
     }
 
-    pub fn handle_command(runtime: &Arc<Mutex<Self>>, command: TrayCommand) {
+    pub fn handle_command(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::Quit => {
-                lock(runtime).shutdown();
+                self.shutdown();
                 tray::request_quit();
             }
             TrayCommand::SetSpinFrame {
@@ -106,10 +102,8 @@ impl Runtime {
                 source,
                 succeeded,
                 at,
-            } => {
-                lock(runtime).on_optimize_finished(source, succeeded, at);
-            }
-            other => lock(runtime).dispatch(other),
+            } => self.on_optimize_finished(source, succeeded, at),
+            other => self.dispatch(other),
         }
     }
 
@@ -363,7 +357,9 @@ impl Runtime {
             if !self.settings.auto_cleanup_enabled || areas.is_empty() {
                 return;
             }
-            crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
+            if crate::log::debug_enabled() {
+                crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
+            }
         }
         let steps = match optimize::step_plan(areas) {
             Ok(steps) if !steps.is_empty() => steps,
@@ -382,69 +378,54 @@ impl Runtime {
             .name("optimize".into())
             .spawn(move || {
                 if notify {
-                    show_notification(
-                        &t!("notification.optimize_start_title"),
-                        &t!("notification.optimize_start_body"),
-                    );
+                    let (title, body) = cleanup_start_toast();
+                    show_notification(&title, &body);
                 }
 
                 let memory_before = MemoryStatus::query().ok();
-                let mut completed = Vec::new();
-                let mut errors = Vec::new();
+                let mut completed = 0;
+                let mut failed = MemoryAreas::empty();
 
                 for step in steps {
-                    let name = step.label;
-                    match (step.run)() {
-                        Ok(()) => {
-                            completed.push(step.area);
-                            crate::log::write(&format!("[optimize] {name} succeeded"));
+                    let result = (step.run)();
+                    if crate::log::debug_enabled() {
+                        let name = step.area.label();
+                        match &result {
+                            Ok(()) => crate::log::write(&format!("[optimize] {name} succeeded")),
+                            Err(error) => {
+                                crate::log::write(&format!("[optimize] {name} failed: {error:#}"));
+                            }
                         }
-                        Err(error) => {
-                            crate::log::write(&format!("[optimize] {name} failed: {error:#}"));
-                            errors.push(step.area);
-                        }
+                    }
+                    if result.is_ok() {
+                        completed += 1;
+                    } else {
+                        failed.insert(step.area);
                     }
                 }
 
-                let finished = cleanup_finished(source, completed.len());
-                let memory_after = MemoryStatus::query().ok();
-                let memory_sample_available = memory_before.is_some() && memory_after.is_some();
-                let (avail_before, memory_load_before) = memory_before
-                    .map(|s| (s.avail_phys, s.memory_load))
-                    .unwrap_or_default();
-                let (avail_after, memory_load_after) = memory_after
-                    .map(|s| (s.avail_phys, s.memory_load))
-                    .unwrap_or_default();
-
-                let (status, toast) = locale::with_current(|| {
-                    let effect_detail = if memory_sample_available {
-                        format_cleanup_effect(
-                            avail_before,
-                            avail_after,
-                            memory_load_before,
-                            memory_load_after,
-                        )
-                    } else {
-                        t!("memory.unavailable").to_string()
-                    };
-                    let completed = MemoryAreas::result_labels(&completed);
-                    let errors = MemoryAreas::result_labels(&errors);
-                    let completed_refs: Vec<&str> = completed.iter().map(String::as_str).collect();
-                    let errors_refs: Vec<&str> = errors.iter().map(String::as_str).collect();
-                    let status =
-                        build_cleanup_result_message(&completed_refs, &errors_refs, &effect_detail);
-                    let toast = notify.then(|| {
-                        crate::messages::cleanup_toast(
-                            &completed_refs,
-                            &errors_refs,
-                            &effect_detail,
-                        )
+                let finished = cleanup_finished(source, completed);
+                let debug = crate::log::debug_enabled();
+                if notify || debug {
+                    let memory_after = MemoryStatus::query().ok();
+                    let messages = locale::with_current(|| {
+                        let effect = match (memory_before, memory_after) {
+                            (Some(before), Some(after)) => format_cleanup_effect(
+                                before.avail_phys,
+                                after.avail_phys,
+                                before.memory_load,
+                                after.memory_load,
+                            ),
+                            _ => t!("memory.unavailable").into_owned(),
+                        };
+                        cleanup_messages(completed, failed, &effect, notify, debug)
                     });
-                    (status, toast)
-                });
-                crate::log::write(&format!("[optimize] result: {status}"));
-                if let Some((title, body)) = toast {
-                    show_notification(&title, &body);
+                    if let Some(line) = messages.log_line {
+                        crate::log::write(&line);
+                    }
+                    if let Some((title, body)) = messages.toast {
+                        show_notification(&title, &body);
+                    }
                 }
 
                 tray::stop_spin();
@@ -502,12 +483,13 @@ impl Runtime {
         self.last_threshold_sample = None;
     }
 
-    /// Reuse the periodic memory reading. Never replay missed ticks after sleep.
+    /// Every dip breaks the streak; only high readings are spaced five seconds apart.
     fn sample_threshold(&mut self, now: Instant, load: u32) -> bool {
         if self.is_optimizing
             || self.stopped
             || !self.settings.auto_cleanup_enabled
             || self.settings.auto_cleanup_threshold == 0
+            || load < self.settings.auto_cleanup_threshold
             || self.settings.memory_areas().is_empty()
         {
             self.reset_threshold();
@@ -523,29 +505,17 @@ impl Runtime {
             }
         }
         self.last_threshold_sample = Some(now);
-        if self.threshold_due(load) {
-            self.above_threshold_ticks = 0;
-            return true;
-        }
-        false
-    }
-
-    fn threshold_due(&mut self, memory_load: u32) -> bool {
-        if memory_load < self.settings.auto_cleanup_threshold {
-            self.above_threshold_ticks = 0;
-            return false;
-        }
         self.above_threshold_ticks = self.above_threshold_ticks.saturating_add(1);
-        threshold_trigger_due(
+        let due = threshold_trigger_due(
             self.above_threshold_ticks,
             self.cleanup_timing
-                .allows(Some(AutoCleanupSource::Threshold), Instant::now()),
-        )
+                .allows(Some(AutoCleanupSource::Threshold), now),
+        );
+        if due {
+            self.above_threshold_ticks = 0;
+        }
+        due
     }
-}
-
-fn lock(runtime: &Arc<Mutex<Runtime>>) -> std::sync::MutexGuard<'_, Runtime> {
-    runtime.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 fn sections_from_status() -> anyhow::Result<(MemorySection, MemorySection)> {
@@ -602,6 +572,15 @@ fn check_worker_start(
     })
 }
 
+fn cleanup_start_toast() -> (Cow<'static, str>, Cow<'static, str>) {
+    locale::with_current(|| {
+        (
+            t!("notification.optimize_start_title"),
+            t!("notification.optimize_start_body"),
+        )
+    })
+}
+
 fn show_notification(title: &str, body: &str) {
     if let Err(error) = win32::notification::show(title, body) {
         crate::log_msg(&format!("[notification] {error:#}"));
@@ -648,10 +627,13 @@ mod tests {
             tx,
         );
         app.configure_metrics(Err(std::io::Error::other("no worker")));
+        // A stale high must survive hover, but not the next tick, whatever the actual load.
+        let previous = Instant::now() - AUTO_CLEANUP_POLL_INTERVAL * 2;
+        assert!(!app.sample_threshold(previous, 100));
         app.dispatch(TrayCommand::RefreshTooltip);
-        assert!(app.last_threshold_sample.is_none());
+        assert_eq!(app.last_threshold_sample, Some(previous));
         app.dispatch(TrayCommand::FallbackSample);
-        assert!(app.last_threshold_sample.is_some());
+        assert_ne!(app.last_threshold_sample, Some(previous));
     }
 
     #[test]
@@ -677,6 +659,35 @@ mod tests {
         app.settings.auto_cleanup_threshold = 80;
         assert!(!app.sample_threshold(now + Duration::from_secs(66), 90));
         assert!(app.sample_threshold(now + Duration::from_secs(71), 90));
+    }
+
+    #[test]
+    fn brief_dip_restarts_the_full_threshold_interval() {
+        let (tx, _rx) = tray::command_channel().unwrap();
+        let mut app = Runtime::new(
+            Settings {
+                auto_cleanup_threshold: 80,
+                ..Settings::default()
+            },
+            tx,
+        );
+        let now = Instant::now();
+        assert!(!app.sample_threshold(now, 80));
+        assert!(!app.sample_threshold(now + Duration::from_secs(2), 79));
+        assert!(!app.sample_threshold(now + Duration::from_secs(3), 80));
+        assert!(!app.sample_threshold(now + Duration::from_secs(5), 90));
+        assert!(app.sample_threshold(now + Duration::from_secs(8), 80));
+    }
+
+    #[test]
+    fn start_notification_keeps_its_language_after_a_switch() {
+        locale::with_locale("zh-TW", || {
+            let (title, body) = cleanup_start_toast();
+            rust_i18n::set_locale("en");
+            assert!(title.contains("記憶體") && body.contains("記憶體"));
+            let (title, body) = cleanup_start_toast();
+            assert!(title.contains("Memory") && body.contains("memory"));
+        });
     }
 
     #[test]
@@ -764,10 +775,11 @@ mod tests {
             let mut app = Runtime::new(Settings::default(), tx);
             app.set_threshold(70);
             let monitor = app.low_memory_monitor.as_ref().unwrap().worker_id();
-            assert!(!app.threshold_due(75));
+            let now = Instant::now();
+            assert!(!app.sample_threshold(now, 75));
             app.set_threshold(90);
-            assert!(!app.threshold_due(91));
-            assert!(app.threshold_due(90));
+            assert!(!app.sample_threshold(now + AUTO_CLEANUP_POLL_INTERVAL, 91));
+            assert!(app.sample_threshold(now + AUTO_CLEANUP_POLL_INTERVAL * 2, 90));
             app.set_threshold(0);
             assert_eq!(
                 app.low_memory_monitor.as_ref().unwrap().worker_id(),
@@ -777,7 +789,7 @@ mod tests {
             assert!(app.low_memory_monitor.is_none());
             app.set_threshold(90);
             assert!(app.low_memory_monitor.is_some());
-            assert!(!app.threshold_due(95));
+            assert!(!app.sample_threshold(now + AUTO_CLEANUP_POLL_INTERVAL * 3, 95));
         });
     }
 
@@ -805,12 +817,12 @@ mod tests {
                 auto_cleanup_threshold: 80,
                 ..Default::default()
             };
-            let runtime = Arc::new(Mutex::new(Runtime::new(settings, tx)));
-            Runtime::handle_command(&runtime, cleanup_finished(source, completed));
-            let mut app = lock(&runtime);
-            assert!(!app.threshold_due(90));
+            let mut app = Runtime::new(settings, tx);
+            app.handle_command(cleanup_finished(source, completed));
+            let now = Instant::now();
+            assert!(!app.sample_threshold(now, 90));
             assert_eq!(
-                app.threshold_due(90),
+                app.sample_threshold(now + AUTO_CLEANUP_POLL_INTERVAL, 90),
                 due,
                 "{source:?}, {completed} completed"
             );

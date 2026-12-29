@@ -201,9 +201,13 @@ fn report_log_file_error(error: &io::Error) {
     }
 }
 
+pub(crate) fn debug_enabled() -> bool {
+    DEBUG_ENABLED.load(Ordering::Relaxed)
+}
+
 /// 调试日志开启时，向 `App.log` 追加一行（默认关闭；单文件 ≤ 2 MiB）。
 pub fn write(msg: &str) {
-    if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+    if !debug_enabled() {
         return;
     }
 
