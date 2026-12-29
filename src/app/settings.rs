@@ -164,7 +164,10 @@ impl MemoryCleanerApp {
     }
 
     pub fn set_run_at_startup(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.startup_setting_pending {
+        if let Some(tray) = &self.tray {
+            tray.set_startup_state(self.settings.run_at_startup, false);
+        }
+        if self.settings.load_error.is_some() || self.startup_setting_pending {
             return;
         }
         self.startup_setting_pending = true;
@@ -182,12 +185,15 @@ impl MemoryCleanerApp {
                             app.settings.run_at_startup = enabled;
                             app.queue_settings_save(cx);
                         }
-                        app.sync_tray();
                     }
                     Err(error) => crate::log_msg(&format!(
                         "[startup] set_enabled({enabled}) failed: {error:#}"
                     )),
                 }
+                if let Some(tray) = &app.tray {
+                    tray.set_startup_state(app.settings.run_at_startup, true);
+                }
+                app.sync_tray();
                 cx.notify();
             });
         })

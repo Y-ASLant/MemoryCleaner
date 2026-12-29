@@ -103,6 +103,10 @@ dialog.window_behavior:
   zh-CN: "应用设置"
   zh-TW: "程式設定"
   en: "Application Settings"
+settings.load_failed:
+  zh-CN: "无法读取 settings.toml。已暂停保存和开机启动同步，请修复文件后重启程序。"
+  zh-TW: "無法讀取 settings.toml，已暫停儲存和同步開機設定。請修復檔案後重開程式。"
+  en: "Cannot read settings.toml. Saving and startup changes are paused. Repair the file and restart."
 settings.save_failed:
   zh-CN: "设置保存失败；请检查配置目录权限，修改设置后将重试"
   zh-TW: "無法儲存設定。請確認設定資料夾的寫入權限，下次修改設定時會再試一次。"

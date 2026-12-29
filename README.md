@@ -182,7 +182,7 @@ cargo run --release
 ```
 assets/                  # 界面截图（主窗口 Win10 / Win11 对比与 Lite 效果图）
 locales/
-└── zh-CN.yml            # 中英文 UI 文案（rust-i18n _version: 2 格式）
+└── zh-CN.yml            # 简体中文、繁体中文与英文 UI 文案（rust-i18n _version: 2 格式）
 
 src/
 ├── lib.rs               # 库 crate：rust_i18n! 注册与各模块导出

@@ -1,5 +1,22 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct PendingLowMemory(bool);
+
+impl PendingLowMemory {
+    fn defer(&mut self) {
+        self.0 = true;
+    }
+
+    fn take_if(&mut self, still_low: impl FnOnce() -> bool) -> bool {
+        std::mem::take(&mut self.0) && still_low()
+    }
+}
+
+fn step_delays(visible: bool) -> Option<(Duration, Duration)> {
+    visible.then_some((Duration::from_millis(60), Duration::from_millis(100)))
+}
+
 async fn show_toast(title: String, body: String) {
     if let Err(e) = smol::unblock(move || win32::notification::show(&title, &body)).await {
         crate::log_msg(&format!("[notification] failed: {e:#}"));
@@ -78,13 +95,19 @@ impl MemoryCleanerApp {
         let step_base = step_index as f32 / total_steps as f32;
         let step_span = 1.0 / total_steps as f32;
 
-        let _ = this.update(cx, |app, cx| {
-            app.optimize_step = t!("optimize.step", name = name.clone()).to_string();
-            app.set_optimize_percent(step_base * 100.0);
-            cx.notify();
-        });
+        let delays = this
+            .update(cx, |app, cx| {
+                app.optimize_step = t!("optimize.step", name = name.clone()).to_string();
+                app.set_optimize_percent(step_base * 100.0);
+                cx.notify();
+                step_delays(app.window_visible())
+            })
+            .ok()
+            .flatten();
 
-        Timer::after(Duration::from_millis(60)).await;
+        if let Some((before, _)) = delays {
+            Timer::after(before).await;
+        }
 
         let result = smol::unblock(run).await;
 
@@ -97,7 +120,9 @@ impl MemoryCleanerApp {
             cx.notify();
         });
 
-        Timer::after(Duration::from_millis(100)).await;
+        if let Some((_, after)) = delays {
+            Timer::after(after).await;
+        }
         result
     }
 
@@ -194,6 +219,7 @@ impl MemoryCleanerApp {
     }
 
     pub(crate) fn memory_monitor_failed(&mut self, cx: &mut Context<Self>) {
+        self.pending_low_memory = Default::default();
         self.low_memory_monitor.take();
         self.sync_tray();
         cx.notify();
@@ -204,7 +230,13 @@ impl MemoryCleanerApp {
     }
 
     pub fn run_auto_cleanup(&mut self, source: AutoCleanupSource, cx: &mut Context<Self>) {
-        if !self.auto_cleanup_active() || self.is_busy() {
+        if !self.auto_cleanup_active() {
+            return;
+        }
+        if self.is_busy() {
+            if source == AutoCleanupSource::LowMemoryNotification {
+                self.pending_low_memory.defer();
+            }
             return;
         }
 
@@ -213,6 +245,15 @@ impl MemoryCleanerApp {
         }
         crate::log::write(&format!("[auto-cleanup] trigger: {}", source.log_label()));
         self.run_optimize_from(source.into(), cx);
+    }
+
+    fn resume_pending_low_memory(&mut self, cx: &mut Context<Self>) {
+        if self
+            .pending_low_memory
+            .take_if(|| self.low_memory_monitor.as_ref().is_some_and(|m| m.is_low()))
+        {
+            self.run_auto_cleanup(AutoCleanupSource::LowMemoryNotification, cx);
+        }
     }
 
     /// 重新评估可配置阈值触发。`above_threshold_ticks`
@@ -248,6 +289,7 @@ impl MemoryCleanerApp {
     }
 
     fn sync_low_memory_monitor(&mut self) {
+        self.pending_low_memory = Default::default();
         self.low_memory_monitor.take();
         if !self.auto_cleanup_active() {
             return;
@@ -339,8 +381,8 @@ impl MemoryCleanerApp {
                     error
                 })
                 .ok();
-            let mut completed: Vec<String> = Vec::new();
-            let mut errors: Vec<String> = Vec::new();
+            let mut completed = Vec::new();
+            let mut errors = Vec::new();
             let mut failure_details = Vec::new();
 
             for (index, step) in steps.into_iter().enumerate() {
@@ -353,13 +395,13 @@ impl MemoryCleanerApp {
                 };
                 match result {
                     Ok(()) => {
-                        completed.push(name.clone());
+                        completed.push(step.area);
                         crate::log::write(&format!("[optimize] {name} succeeded"));
                     }
                     Err(error) => {
                         let detail = format!("{name}: {error:#}");
                         failure_details.push(detail);
-                        errors.push(name);
+                        errors.push(step.area);
                     }
                 }
             }
@@ -397,6 +439,8 @@ impl MemoryCleanerApp {
                     if let Some(tray) = &mut app.tray {
                         tray.stop_spin();
                     }
+                    let completed = MemoryAreas::result_labels(&completed);
+                    let errors = MemoryAreas::result_labels(&errors);
                     let completed_refs: Vec<&str> = completed.iter().map(|s| s.as_str()).collect();
                     let errors_refs: Vec<&str> = errors.iter().map(|s| s.as_str()).collect();
                     app.optimize_has_errors = !errors.is_empty();
@@ -429,7 +473,7 @@ impl MemoryCleanerApp {
                     crate::log::write(&format!("[optimize] result: {notification_status}"));
                     app.sync_tray();
                     cx.notify();
-                    if app.settings.show_optimization_notifications {
+                    let toast = if app.settings.show_optimization_notifications {
                         Some(crate::messages::cleanup_toast(
                             &completed_refs,
                             &errors_refs,
@@ -437,7 +481,9 @@ impl MemoryCleanerApp {
                         ))
                     } else {
                         None
-                    }
+                    };
+                    app.resume_pending_low_memory(cx);
+                    toast
                 })
                 .ok()
                 .flatten();
@@ -502,9 +548,35 @@ impl MemoryCleanerApp {
                 app.icon_cache_result_timer = Some(Self::result_timer(cx, |app| {
                     app.icon_cache_status.clear();
                 }));
+                app.resume_pending_low_memory(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PendingLowMemory, step_delays};
+
+    #[test]
+    fn pending_low_memory_is_coalesced_and_rechecked_once() {
+        let mut pending = PendingLowMemory::default();
+        assert!(!pending.take_if(|| panic!("no pending signal")));
+        pending.defer();
+        pending.defer();
+        assert!(!pending.take_if(|| false));
+        assert!(!pending.take_if(|| true));
+        pending.defer();
+        assert!(pending.take_if(|| true));
+        assert!(!pending.take_if(|| true));
+    }
+
+    #[test]
+    fn hidden_window_skips_animation_only() {
+        assert!(step_delays(false).is_none());
+        let (before, after) = step_delays(true).unwrap();
+        assert!(!before.is_zero() && !after.is_zero());
     }
 }

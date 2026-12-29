@@ -19,7 +19,7 @@ main.rs → wake-signal check → ensure_elevated() → wake-signal retry → si
  ├─ optimize.rs (MemoryAreas bitflags → NT cache-purge steps)
  ├─ settings.rs (TOML persistence at %APPDATA%\MemoryCleaner\settings.toml)
  ├─ privileges.rs (SeProfileSingleProcessPrivilege, SeIncreaseQuotaPrivilege)
- ├─ tray.rs (tray-icon crate, App.png embedded via include_bytes!)
+ ├─ tray.rs (tray-icon crate, precomputed tray.rgba frames)
  ├─ icon_cache.rs (Explorer icon cache purge)
  ├─ version.rs (version constant)
  ├─ ui/ (GPUI components; settings_page/ separates cleanup, exclusions, behavior, and footer)
@@ -27,12 +27,12 @@ main.rs → wake-signal check → ensure_elevated() → wake-signal retry → si
 ```
 
 - **Entry flow:** `main.rs` → minimum-OS gate (`win32::os::is_supported`, build ≥ 9200 = Windows 8) → wake any running instance via the named show-window event (before elevation, so a same-integrity launch needs no UAC) → `ensure_elevated()` → wake-signal retry → single-instance mutex + wake event watcher → `locale::apply` → `notification::init` → install tray + bind hotkey sender → GPUI app with `QuitMode::Explicit` → `open_main_window`. `MemoryCleanerApp::new` synchronizes the hotkey and schedules startup synchronization in the background.
-- **i18n:** `rust-i18n` with `locales/zh-CN.yml` (single file, `_version: 2`, zh-CN + en). `rust_i18n::i18n!` is invoked once in `lib.rs`. `settings.language` is `auto` | `zh-CN` | `en`; `auto` uses `GetUserDefaultUILanguage` via `win32::os::system_ui_locale()`. Language changes call `MemoryCleanerApp::apply_locale()` to refresh memory labels and tray menu text immediately.
+- **i18n:** `rust-i18n` with `locales/zh-CN.yml` (single file, `_version: 2`, zh-CN, zh-TW, en). `rust_i18n::i18n!` is invoked once in `lib.rs`. `settings.language` is `auto` | `zh-TW` | `zh-CN` | `en`; `auto` uses `GetUserDefaultUILanguage` via `win32::os::system_ui_locale()`. Language changes call `MemoryCleanerApp::apply_locale()` to refresh memory labels and tray menu text immediately.
 - **Async runtime:** `smol` for async task execution (optimization progress updates, memory polling, toast display).
 - **UI stack:** `gpui-kit` (GPUI + Button, Checkbox, Switch, GroupBox, ProgressCircle, Kbd).
 - **Native layer:** `src/win32/` wraps low-level Windows APIs; `src/optimize.rs` orchestrates the cleanup steps.
 - **Console suppression:** `main.rs` uses `#![windows_subsystem = "windows"]`; diagnostics go to `OutputDebugStringA` (viewable via DebugView). Optional file logging via `src/log.rs` when `debug_logging` is enabled.
-- **Tray command channel:** A single `mpsc` channel carries `TrayCommand` from tray events, global hotkeys, the single-instance wake event, the low-memory monitor, and tray spin ticks into `app.rs` via blocking `recv()` — no idle polling loop.
+- **Tray command channel:** A `smol` channel carries tray events, hotkeys, single-instance wake and low-memory commands to the GPUI foreground task.
 - **Automatic-cleanup monitors:** `MemoryCleanerApp` owns the cancellable native low/high-memory monitor and the threshold polling task. Both follow `auto_cleanup_enabled`; threshold polling exists only when `auto_cleanup_threshold > 0`, and threshold changes restart it with a fresh sustained-pressure count.
 - **Window lifecycle:** Closing with `close_to_notification_area` hides the GPUI window to tray and may destroy the window handle; `activate_window` reopens it. Memory polling pauses while hidden.
 - **Settings side effects:** Hotkey registration is transactional: register the replacement before releasing the previous worker, and commit settings only on success. Startup synchronization uses `smol::unblock`; pending updates disable the startup switch, failures retain settings, and each `schtasks` child wait has a 10-second deadline.
@@ -44,7 +44,7 @@ main.rs → wake-signal check → ensure_elevated() → wake-signal retry → si
 |---|---|
 | `src/` | Application source (binary crate, main.rs entry point) |
 | `src/ui/` | GPUI UI components (layout, memory_card, settings_page, theme, title_bar) |
-| `locales/` | rust-i18n translation YAML (`zh-CN.yml`, zh-CN + en strings) |
+| `locales/` | rust-i18n translation YAML (`zh-CN.yml`, zh-CN, zh-TW, en strings) |
 | `docs/` | Project docs (`CHANGELOG.md`, technical comparisons) |
 | `.github/workflows/` | GitHub Actions build and tag-release workflows |
 | `src/win32/` | Win32/NT API bindings (hotkey, memory_notification, notification, nt, os, process, single_instance, startup, volume, window) |
@@ -86,10 +86,10 @@ just clean # cargo clean + remove dist/
 - **Error handling:** Functions return `Result<T, E>` or use `Option` for fallible lookups. `anyhow` is used in optimize/icon_cache paths; settings and most UI code use concrete errors.
 - **Unsafe / FFI:** `unsafe` is concentrated in `src/win32/` (NT API calls, privilege token manipulation, hotkey message loop) and `src/optimize.rs` (NtSetSystemInformation). Each unsafe block is narrowly scoped.
 - **Naming:** Standard Rust conventions — `snake_case` functions/variables, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants. Win32 wrappers match the original API names.
-- **State management:** `MemoryCleanerApp` in `app.rs` owns all application state (settings, memory stats, optimization progress, hotkey recording). UI reads from this state via GPUI's `Render` trait.
-- **Settings persistence:** TOML file at `%APPDATA%\MemoryCleaner\settings.toml`, written atomically (temp file + rename), debounced 300 ms. Debounced writes run through `smol::unblock` with serialization and generation checks; shutdown invalidates pending snapshots and saves synchronously. Save failures appear in the settings dialog.
+- **State management:** `MemoryCleanerApp` in `src/app/mod.rs` owns all application state (settings, memory stats, optimization progress, hotkey recording). UI reads from this state via GPUI's `Render` trait.
+- **Settings persistence:** TOML file at `%APPDATA%\MemoryCleaner\settings.toml`, written atomically (temp file + rename), debounced 300 ms. Debounced writes run through `smol::unblock` with serialization and generation checks; shutdown invalidates pending snapshots and saves synchronously. The settings dialog reports load and save errors. A failed load suspends writes and startup synchronization until a successful restart.
 - **Bitflags:** `MemoryAreas` in `optimize.rs` uses the `bitflags` crate to represent configurable cleaning regions.
-- **Embedded assets:** `App.ico` compiled into the binary via `winres` (`build.rs`); `App.png` embedded via `include_bytes!` in `tray.rs`.
+- **Embedded assets:** `App.ico` compiled into the binary via `winres` (`build.rs`); `build.rs` converts `App.png` into four frames in `tray.rgba`, embedded by `tray.rs`.
 - **Debug logging:** `log_msg()` always writes to `OutputDebugString` (and stderr in debug builds). `log::write()` additionally appends to `App.log` beside the executable when `settings.debug_logging` is true. Retention runs on the first write after enabling and at most hourly thereafter: timestamped lines older than 7 days are removed, malformed content is capped at 256 lines / 64 KiB, and file I/O failures are reported through the debug stream.
 - **Platform UI chrome:** `win32::os::is_windows_11_or_later()` uses `RtlGetVersion` (build ≥ 22000 = Win11). `ui::theme::init_light_theme` sets gpui-kit `radius` / `radius_lg` to 0 and disables `shadow` on Win10 so buttons, cards, and dialogs render with square corners. Custom UI must use `cx.theme().radius`, not hardcoded `rounded(px(...))`. Button tooltips must use `ui::theme::button_tooltip` to honor the shadow flag. In gpui-component 0.9.1, Dialog and tooltip shadows (including chart tooltips) do not honor that flag and cannot be disabled through public outer-surface styling; do not claim all component shadows are disabled or edit Cargo registry sources.
 
@@ -149,7 +149,7 @@ Implemented settings that must **not** be listed as unimplemented:
 
 ## Tray Icon Spin During Cleanup
 
-While `run_optimize` is in progress, `tray::start_spin()` posts `TrayCommand::SetSpinFrame` ticks every 96ms; the GPUI thread applies them via `set_icon`. Do not call `TrayIcon::set_icon` from background threads — `tray-icon` requires the Win32 tray window thread.
+During cleanup, `Tray::start_spin` schedules a foreground task that calls `set_icon` every 96 ms. Do not call `TrayIcon::set_icon` from background threads — `tray-icon` requires the Win32 tray window thread.
 
 ## Runtime / Tooling Preferences
 
